@@ -6,7 +6,7 @@ from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, st
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from . import ipp_client, ted_extractor
+from . import cola_ipp, ted_extractor
 from .config import api_token, load_printers
 from .escpos_render import build_receipt
 from .models import DocumentSpec, LabelSpec, PdfLabelSpec, PrinterPublic, RawPayload, ReceiptSpec
@@ -22,6 +22,8 @@ logging.basicConfig(
 app = FastAPI(title="Impresoras POS", version="0.1.0")
 _manager = PrinterManager(load_printers())
 _expected_token = api_token()
+_colas = cola_ipp.ColasIPP()   # 1-dic-2026: la cola de /document de cada impresora IPP
+DRENAR_MAX_S = 90.0             # al apagar, lo que se espera a que la cola termine (docker-compose: stop_grace_period 100s)
 
 
 @app.on_event("startup")
@@ -33,6 +35,13 @@ async def _startup_cleanup_ted_cache() -> None:
             logging.getLogger(__name__).info(f"TED cache cleanup: borrados {removed} archivos")
     except Exception as e:
         logging.getLogger(__name__).warning(f"TED cache cleanup falló: {e}")
+
+
+@app.on_event("shutdown")
+async def _shutdown_drenar_colas() -> None:
+    """Al apagar (deploy, restart): uvicorn ya esperó las peticiones abiertas; aquí se espera lo que quedó en la cola de
+    /document de alguien que ya colgó, para no cortar un documento a medias."""
+    await _colas.drenar(DRENAR_MAX_S)
 
 
 def auth(authorization: str | None = Header(default=None)) -> None:
@@ -47,8 +56,9 @@ def auth(authorization: str | None = Header(default=None)) -> None:
 
 
 @app.get("/health")
-def health() -> dict:
-    return {"ok": True, "printers": len(_manager.printers)}
+async def health() -> dict:
+    # colas: por impresora IPP usada desde el arranque, si hay un documento en curso y cuántos esperan (para desplegar sin cortar nada).
+    return {"ok": True, "printers": len(_manager.printers), "colas": _colas.estado()}
 
 
 @app.get("/printers", response_model=list[PrinterPublic], dependencies=[Depends(auth)])
@@ -228,12 +238,14 @@ async def print_receipt(printer_id: str, spec: ReceiptSpec) -> dict:
 @app.post("/document/{printer_id}", dependencies=[Depends(auth)])
 async def print_document(printer_id: str, spec: DocumentSpec) -> dict:
     """
-    Descarga un PDF desde la URL provista y lo envía a la impresora IPP
-    indicada (típicamente facturas A4 a una Brother/EPSON/HP en red).
+    Baja un PDF desde la URL y lo imprime en la impresora IPP indicada (facturas, albaranes y hojas A4 en la Brother).
 
-    El servicio nunca cachea el PDF: cada print es un download fresco para
-    asegurar que el documento es la versión actual de Bsale (las URLs llevan
-    parámetros de firma).
+    1-dic-2026: pasa por la cola de la impresora (cola_ipp.py): un documento a la vez, en orden de llegada, sin rechazar por
+    ocupada, y aunque quien llamó cuelgue el documento sale completo. Éxito: 200 como antes, más espera_cola_s y reintentos.
+    Falla: 503 (nunca 502, que Cloudflare tapa) con detail {codigo, paginas_total, paginas_enviadas, pagina_fallida,
+    resultado_desconocido, mensaje}. Con resultado_desconocido false se sabe que no salió nada del documento.
+
+    El servicio nunca cachea el PDF: cada impresión baja el PDF de nuevo.
     """
     cfg = _manager.printers.get(printer_id)
     if not cfg:
@@ -244,124 +256,10 @@ async def print_document(printer_id: str, spec: DocumentSpec) -> dict:
             f"Impresora '{printer_id}' usa protocolo '{cfg.protocol}'. "
             f"Para PDFs por red usa una impresora con protocol=ipp.",
         )
-
-    # Descargar el PDF
-    import httpx as _httpx
-    log = logging.getLogger(__name__)
-    log.info(f"IPP document → {printer_id} pdf_url={spec.pdf_url}")
     try:
-        async with _httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
-            r = await client.get(spec.pdf_url)
-            r.raise_for_status()
-            pdf_bytes = r.content
-    except _httpx.HTTPError as e:
-        raise HTTPException(502, f"Error descargando PDF: {e}")
-
-    if not pdf_bytes or pdf_bytes[:4] != b"%PDF":
-        raise HTTPException(
-            502,
-            f"La URL no devolvió un PDF válido (primeros bytes: {pdf_bytes[:8]!r}, size={len(pdf_bytes)})",
-        )
-
-    # Enviar a la impresora IPP. Las Brother T-series (y muchas inkjet de
-    # oficina) NO soportan PDF ni PostScript via IPP. Suelen aceptar:
-    #   - image/jpeg
-    #   - image/pwg-raster (IPP Everywhere)
-    #   - image/urf (AirPrint)
-    #   - application/vnd.brother-hbpl (propietario)
-    #
-    # Cascada: PDF → PostScript → JPEG (1 job por página). El primero que
-    # acepte la impresora gana. Para Brother DCP-T720DW va directo al JPEG.
-    async def _try_print(payload: bytes, fmt: str, job_suffix: str = "") -> dict:
-        return await ipp_client.print_pdf(
-            cfg.device,
-            payload,
-            copies=spec.copies,
-            document_format=fmt,
-            requesting_user=spec.requesting_user_name,
-            job_name=f"dashboard-{printer_id}{job_suffix}",
-        )
-
-    def _is_format_error(exc: Exception) -> bool:
-        return "format-not-supported" in str(exc).lower()
-
-    async def _convert_pdf_to_ps(pdf: bytes) -> bytes:
-        """Convierte PDF a PostScript usando pdftops (poppler-utils)."""
-        import asyncio as _asyncio
-        import subprocess as _sp
-        proc = await _asyncio.create_subprocess_exec(
-            "pdftops", "-", "-",
-            stdin=_sp.PIPE, stdout=_sp.PIPE, stderr=_sp.PIPE,
-        )
-        out, err = await _asyncio.wait_for(proc.communicate(input=pdf), timeout=30.0)
-        if proc.returncode != 0:
-            raise RuntimeError(f"pdftops failed: {err.decode('utf-8', errors='replace')[:200]}")
-        return out
-
-    def _pdf_to_jpeg_pages(pdf: bytes, dpi: int = 200) -> list[bytes]:
-        """Convierte cada página del PDF a JPEG bytes con pdf2image."""
-        from pdf2image import convert_from_bytes
-        from io import BytesIO
-        pages = convert_from_bytes(pdf, dpi=dpi)
-        out = []
-        for p in pages:
-            buf = BytesIO()
-            p.convert("RGB").save(buf, format="JPEG", quality=92, optimize=True)
-            out.append(buf.getvalue())
-        return out
-
-    try:
-        # Intento 1: PDF
-        try:
-            result = await _try_print(pdf_bytes, spec.document_format)
-            result["format"] = spec.document_format
-            return result
-        except ipp_client.IPPError as e:
-            if not _is_format_error(e):
-                raise
-
-        # Intento 2: PostScript
-        log.info("Impresora rechazó PDF, intentando PostScript...")
-        try:
-            ps_bytes = await _convert_pdf_to_ps(pdf_bytes)
-            log.info(f"PDF→PS OK ({len(pdf_bytes)}→{len(ps_bytes)} bytes), reintentando...")
-            result = await _try_print(ps_bytes, "application/postscript")
-            result["format"] = "application/postscript"
-            result["converted_from"] = "application/pdf"
-            return result
-        except ipp_client.IPPError as e:
-            if not _is_format_error(e):
-                raise
-        except FileNotFoundError:
-            log.warning("pdftops no disponible, salto PostScript")
-        except (RuntimeError, Exception) as e:
-            log.warning(f"PDF→PS falló: {e}, salto a JPEG")
-
-        # Intento 3: JPEG (1 job por página)
-        log.info("Impresora rechazó PostScript, convirtiendo a JPEG por página...")
-        import asyncio as _asyncio2
-        try:
-            loop = _asyncio2.get_event_loop()
-            jpegs = await loop.run_in_executor(None, _pdf_to_jpeg_pages, pdf_bytes, 200)
-        except Exception as e:
-            raise HTTPException(500, f"Error convirtiendo PDF a JPEG: {e}")
-
-        log.info(f"PDF→JPEG OK ({len(pdf_bytes)} bytes → {len(jpegs)} págs)")
-        last_result = None
-        for idx, jpg in enumerate(jpegs, start=1):
-            log.info(f"Imprimiendo pág {idx}/{len(jpegs)}: {len(jpg)} bytes JPEG")
-            last_result = await _try_print(jpg, "image/jpeg", job_suffix=f"-p{idx}")
-        last_result["format"] = "image/jpeg"
-        last_result["converted_from"] = "application/pdf"
-        last_result["pages"] = len(jpegs)
-        return last_result
-
-    except ipp_client.IPPError as e:
-        raise HTTPException(502, f"Impresora IPP rechazó: {e}")
-    except _httpx.ConnectError as e:
-        raise HTTPException(503, f"Impresora IPP no responde: {e}")
-    except _httpx.HTTPError as e:
-        raise HTTPException(502, f"Error IPP: {e}")
+        return await _colas.imprimir(cfg, spec)
+    except cola_ipp.FallaDocumento as falla:
+        raise HTTPException(503, detail=falla.detalle())
 
 
 # ── TED Prefetch ─────────────────────────────────────────────────────────────

@@ -31,6 +31,18 @@ class PrinterConfig:
     # 26-nov-2026: revisar el estado del puerto (LPGETSTATUS de usblp) antes y después de imprimir un PDF de etiqueta. Sin papel, tapa abierta o
     # error: no se manda (503). La POS-9200L respondió 0x18 lista (24-nov-2026). Solo para las impresoras que lo piden en printers.yml.
     check_paper: bool = False
+    # IPP, POST /document (1-dic-2026). Cada impresora IPP tiene su cola: un documento a la vez, en orden de llegada (cola_ipp.py).
+    # Sin estas claves en printers.yml, los formatos quedan como antes (la cascada PDF → PostScript → JPEG).
+    #   ipp_format: "auto" (la cascada, un trabajo por hoja en JPEG), "image/jpeg" (directo a JPEG sin probar PDF ni PostScript,
+    #               un trabajo por hoja) o "image/pwg-raster" (el documento entero en UN trabajo, A4 a 300 dpi: así nada de otro
+    #               computador se mete entre sus hojas; probarlo en papel antes de dejarlo).
+    #   ipp_pwg_type: "srgb_8" (color, como el JPEG) o "sgray_8" (gris). Solo con image/pwg-raster.
+    #   ipp_busy_retry_s: hasta cuántos segundos se repite una hoja si la impresora dice ocupada (0x0507) o no abre la conexión.
+    #   ipp_timeout_s: espera de la respuesta a cada trabajo (antes 30 s). La Brother no contesta mientras imprime lo anterior.
+    ipp_format: str = "auto"
+    ipp_pwg_type: str = "srgb_8"
+    ipp_busy_retry_s: float = 45.0
+    ipp_timeout_s: float = 120.0
 
 
 def load_printers(path: str | None = None) -> dict[str, PrinterConfig]:

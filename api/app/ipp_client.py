@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import struct
+import time
 
 import httpx
 
@@ -35,6 +36,8 @@ STATUS_OK                       = 0x0000
 STATUS_OK_IGNORED               = 0x0001
 STATUS_OK_ATTRIBUTES_OR_VALUES  = 0x0002
 STATUS_CLIENT_ERROR_BAD_REQUEST = 0x0400
+STATUS_DOCUMENT_FORMAT_NOT_SUPPORTED = 0x040A
+STATUS_SERVER_ERROR_BUSY        = 0x0507
 
 # Delimiter tags
 TAG_OPERATION_ATTRS = 0x01
@@ -163,6 +166,59 @@ _IPP_STATUS_NAMES = {
 }
 
 
+def _parse_job_attributes(data: bytes) -> dict:
+    """job-id, job-state y job-state-reasons de la respuesta a un Print-Job, lo que venga. Solo para el registro: nunca lanza."""
+    out: dict = {}
+    try:
+        i, nombre = 8, None
+        while i < len(data):
+            tag = data[i]
+            i += 1
+            if tag == TAG_END_ATTRS:
+                break
+            if tag < 0x10:  # comienzo de un grupo
+                continue
+            nlen = struct.unpack(">H", data[i:i + 2])[0]
+            i += 2
+            if nlen:  # sin nombre: otro valor del atributo anterior
+                nombre = data[i:i + nlen].decode("utf-8", "replace")
+            i += nlen
+            vlen = struct.unpack(">H", data[i:i + 2])[0]
+            i += 2
+            valor = data[i:i + vlen]
+            i += vlen
+            if nombre in ("job-id", "job-state") and tag in (TAG_INTEGER, TAG_ENUM) and vlen == 4:
+                out.setdefault(nombre, struct.unpack(">i", valor)[0])
+            elif nombre == "job-state-reasons" and tag == TAG_KEYWORD:
+                out.setdefault(nombre, []).append(valor.decode("utf-8", "replace"))
+    except (struct.error, IndexError):
+        pass
+    return out
+
+
+# ── Errores ─────────────────────────────────────────────────────────────────
+
+class IPPError(Exception):
+    """La impresora rechazó el trabajo: contestó un status IPP de error, o un HTTP que no es 2xx. No lo tomó."""
+
+    def __init__(self, mensaje: str = "", status: int | None = None):
+        super().__init__(mensaje)
+        self.status = status
+
+
+class IPPOcupada(IPPError):
+    """La impresora contestó server-error-busy (0x0507): no tomó el trabajo y se puede repetir."""
+
+
+class IPPSinConexion(Exception):
+    """No se abrió la conexión (rechazada, sin ruta o sin respuesta al conectar): no se mandó nada y se puede repetir."""
+
+
+class IPPResultadoDesconocido(Exception):
+    """Se mandaron datos y no llegó una respuesta IPP (tiempo agotado, conexión cortada o respuesta que no es IPP): la
+    impresora pudo haber tomado el trabajo, así que no se repite."""
+
+
 # ── API pública ─────────────────────────────────────────────────────────────
 
 async def print_pdf(
@@ -234,5 +290,77 @@ async def print_pdf(
     }
 
 
-class IPPError(Exception):
-    """Error reportado por la impresora IPP."""
+
+async def enviar_trabajo(
+    printer_uri: str,
+    datos: bytes,
+    *,
+    document_format: str,
+    copies: int = 1,
+    requesting_user: str = "anonymous",
+    job_name: str = "dashboard-print",
+    timeout: float = 120.0,
+    timeout_conexion: float = 5.0,
+) -> dict:
+    """
+    Un Print-Job con la falla clasificada, para saber si se puede repetir (1-dic-2026, cola de /document):
+
+      IPPSinConexion           no se abrió la conexión: no se mandó nada; se puede repetir.
+      IPPOcupada               contestó server-error-busy (0x0507): no tomó el trabajo; se puede repetir.
+      IPPError                 lo rechazó (otro status IPP de error, o un HTTP que no es 2xx): no lo tomó; no se repite.
+      IPPResultadoDesconocido  se mandaron datos y no llegó una respuesta IPP: pudo haberlo tomado; no se repite.
+
+    timeout es la espera de cada escritura y de la respuesta. La Brother no contesta un Print-Job mientras imprime la hoja
+    anterior (medido el 1-dic-2026: hasta 12,7 s entre hojas de un mismo documento), así que esa espera es normal, no una falla.
+    Cada llamada abre su propia conexión: un ConnectError quiere decir que no salió ningún byte.
+    """
+    request = _build_print_job_request(
+        printer_uri,
+        datos,
+        copies=copies,
+        document_format=document_format,
+        requesting_user=requesting_user,
+        job_name=job_name,
+    )
+    http_url = printer_uri.replace("ipp://", "http://", 1).replace("ipps://", "https://", 1)
+    headers = {"Content-Type": "application/ipp"}
+
+    log.info(f"IPP Print-Job → {http_url} ({len(datos)} bytes {document_format}, {copies} copias, {job_name})")
+    t0 = time.monotonic()
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=timeout_conexion), verify=False) as client:
+            response = await client.post(http_url, content=request, headers=headers)
+    except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+        raise IPPSinConexion(f"{type(e).__name__}: {e}") from e
+    except (httpx.UnsupportedProtocol, httpx.LocalProtocolError) as e:
+        raise IPPError(f"No se pudo armar el pedido a la impresora: {type(e).__name__}: {e}") from e
+    except httpx.HTTPError as e:
+        raise IPPResultadoDesconocido(f"{type(e).__name__} tras {time.monotonic() - t0:.1f} s") from e
+    segundos = time.monotonic() - t0
+
+    if not response.is_success:
+        log.info(f"IPP response: HTTP {response.status_code} en {segundos:.2f} s")
+        raise IPPError(f"HTTP {response.status_code}")
+
+    status, reason = _parse_response_status(response.content)
+    attrs = _parse_job_attributes(response.content) if status >= 0 else {}
+    log.info(
+        f"IPP response: status=0x{max(status, 0):04X} ({reason}) en {segundos:.2f} s, "
+        f"job-id={attrs.get('job-id')}, job-state={attrs.get('job-state')}"
+    )
+    if status < 0:
+        raise IPPResultadoDesconocido(f"Respuesta IPP inválida: {reason}")
+    if status == STATUS_SERVER_ERROR_BUSY:
+        raise IPPOcupada(f"{reason} (0x{status:04X})", status=status)
+    if status >= 0x0200:
+        raise IPPError(f"{reason} (0x{status:04X})", status=status)
+
+    return {
+        "status": "printed",
+        "ipp_status": status,
+        "ipp_reason": reason,
+        "bytes": len(datos),
+        "copies": copies,
+        "job_id": attrs.get("job-id"),
+        "segundos": round(segundos, 2),
+    }

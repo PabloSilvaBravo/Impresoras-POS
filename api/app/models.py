@@ -132,6 +132,11 @@ class DocumentSpec(BaseModel):
     copies: int = Field(1, ge=1, le=10)
     document_format: str = "application/pdf"
     requesting_user_name: str = "anonymous"
+    # 1-dic-2026 (contrato v2 con el dashboard): segundos, contados desde que llega el pedido, en que el documento tiene que alcanzar a
+    # mandar su primera hoja (esperando su turno en la cola, preparándose o esperando a la impresora ocupada o detenida). Si no alcanza,
+    # no se manda nada y responde 503 ocupada_agotada con resultado_desconocido false. Una vez que salió la primera hoja, el documento
+    # sigue hasta el final. Sin el campo, sin plazo (como antes). La Pi anterior lo ignora.
+    espera_max_s: int | None = Field(None, ge=0, le=86400)
 
 
 class TedSpec(BaseModel):

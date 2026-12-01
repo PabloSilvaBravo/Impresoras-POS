@@ -1,0 +1,5 @@
+# Solo para correr las pruebas en un computador (no entra a la imagen de Docker):
+#   python3.12 -m venv .venv && .venv/bin/pip install -r api/requirements.txt -r api/requirements-dev.txt
+#   cd api && ../.venv/bin/pytest
+# Necesitan poppler (pdftoppm, pdfinfo, pdftops). En macOS, las de PWG Raster comparan además contra libcups.
+pytest>=8,<9

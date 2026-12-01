@@ -19,4 +19,5 @@ COPY app ./app
 
 EXPOSE 8000
 
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# 1-dic-2026: al detener, uvicorn espera las peticiones abiertas hasta 90 s y después sigue el apagado (main.py); Docker mata a los 100 s.
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--timeout-graceful-shutdown", "90"]

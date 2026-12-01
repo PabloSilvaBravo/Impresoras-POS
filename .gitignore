@@ -6,3 +6,4 @@ __pycache__/
 api/config/printers.yml
 *.log
 .DS_Store
+.pytest_cache/

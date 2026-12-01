@@ -369,10 +369,12 @@ grep -q '^colas_ipp:' api/config/printers.yml || \
 git fetch origin && git checkout feat/cola-brother  # o la rama de producción, ya con esto mezclado
 docker compose up -d --force-recreate --build      # imagen nueva: CMD con --timeout-graceful-shutdown 90
 curl -s localhost:8000/health
-docker compose logs --since 5m api | grep -E "printers.yml|Traceback" || echo "sin avisos"
+docker compose logs --since 5m api | grep -E "printers.yml|no dice su estado|Traceback" || echo "sin avisos"
 ```
 
 `colas_ipp` se puede agregar antes o después del código: el anterior la ignora.
+«no dice su estado» en el registro quiere decir que la Brother no contestó la consulta de estado y la cola
+manda sin esperar, como antes del contrato v2.
 Para volver atrás, también sin documentos en curso:
 
 ```bash

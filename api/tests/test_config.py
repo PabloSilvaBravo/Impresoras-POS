@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import importlib.util
 import logging
+import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -42,6 +44,20 @@ def test_db39d6c_arranca_con_el_printers_yml_que_trae_colas_ipp():
     assert list(printers) == ["principal", "punto_de_venta", "etiquetas_100x150", "brother"]
     assert printers["etiquetas_100x150"].check_paper is True and printers["etiquetas_100x150"].default_gap_mm == 3
     assert printers["brother"].device == "ipp://192.168.1.42:631/ipp/print"
+
+
+def test_db39d6c_entero_arranca_con_ese_printers_yml(tmp_path):
+    """La app de db39d6c completa (git archive), importada como la importa uvicorn, con CONFIG_PATH al printers.yml con colas_ipp."""
+    raiz = Path(__file__).resolve().parents[2]
+    arch = subprocess.run(["git", "-C", str(raiz), "archive", "db39d6c", "api/app"], capture_output=True)
+    if arch.returncode != 0:
+        pytest.skip("sin git o sin el commit db39d6c en este clon")
+    subprocess.run(["tar", "-x", "-C", str(tmp_path)], input=arch.stdout, check=True)
+    r = subprocess.run([sys.executable, "-c", "import app.main as m; print(sorted(m._manager.printers))"],
+                       cwd=tmp_path / "api", env={**os.environ, "CONFIG_PATH": str(PI), "API_TOKEN": ""},
+                       capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr[-800:]
+    assert r.stdout.strip() == "['brother', 'etiquetas_100x150', 'principal', 'punto_de_venta']"
 
 
 def test_db39d6c_revienta_con_las_opciones_dentro_de_la_impresora(tmp_path):

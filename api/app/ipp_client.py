@@ -100,9 +100,13 @@ def _build_print_job_request(
         + _attr(TAG_NAME,      b"job-name",                      job_name.encode("utf-8"))
         + _attr(TAG_MIMETYPE,  b"document-format",               document_format.encode("ascii"))
     )
+    # sides one-sided en cada trabajo (1-dic-2026, regla de Pablo: «jamás debes imprimir en ambas caras, siempre 1 cara,
+    # siempre, sino la impresora se atasca»). La Brother DCP-T720DW acepta doble cara y se atasca con ella: ese día una
+    # prueba mandada en doble cara desde un Mac la dejó con media-jam. No depender de sides-default de la impresora.
     job_attrs = (
         bytes([TAG_JOB_ATTRS])
         + _attr(TAG_INTEGER,   b"copies",                        struct.pack(">i", copies))
+        + _attr(TAG_KEYWORD,   b"sides",                         b"one-sided")
     )
     end = bytes([TAG_END_ATTRS])
     return header + op_attrs + job_attrs + end + pdf_bytes

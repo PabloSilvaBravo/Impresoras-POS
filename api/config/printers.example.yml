@@ -45,15 +45,27 @@ printers:
   #     - "www.mechatronicstore.cl"
 
   # Ejemplo: impresora WiFi via IPP (Brother DCP-T720DW, EPSON, HP, etc.)
-  # POST /document/{id} pasa por la cola de la impresora (README §9). Las claves ipp_* son opcionales; sin ellas, como antes.
-  # El código anterior al 1-dic-2026 no las conoce y no arranca con ellas: agrégalas después de desplegarlo.
+  # POST /document/{id} pasa por la cola de la impresora (README §9).
+  # >>> Brother: descomentar estas líneas
   # - id: brother
   #   name: "Brother DCP-T720DW - Oficina"
   #   model: dcp-t720dw
   #   protocol: ipp
   #   device: ipp://192.168.1.42:631/ipp/print  # device aquí es la URI IPP
-  #   ipp_format: image/jpeg     # auto (por omisión): PDF → PostScript → JPEG. image/jpeg: directo a JPEG, un trabajo por hoja.
-  #                              # image/pwg-raster: el documento entero en UN trabajo (A4, 300 dpi); probarlo en papel antes.
-  #   ipp_pwg_type: sgray_8      # solo con image/pwg-raster: srgb_8 (color, por omisión) o sgray_8 (gris, pesa menos)
-  #   ipp_busy_retry_s: 45       # hasta cuánto se repite una hoja si la impresora dice ocupada o no abre la conexión
-  #   ipp_timeout_s: 120         # espera de la respuesta a cada trabajo (la Brother no contesta mientras imprime lo anterior)
+  # <<<
+
+# Opciones de la cola de /document de cada impresora IPP (README §9, 1-dic-2026). Van aquí, al nivel de printers y nunca dentro
+# de la lista: el código anterior no arranca con una clave que no conoce dentro de una impresora, y esta clave de afuera la
+# ignora, así que se puede volver atrás sin tocar este archivo. Sin colas_ipp, todo como antes. Se aplican con
+# docker compose restart api.
+# >>> colas_ipp: descomentar estas líneas
+# colas_ipp:
+#   brother:
+#     ipp_format: image/jpeg       # auto (por omisión): PDF, PostScript y JPEG. image/jpeg: directo a JPEG, un trabajo por hoja.
+#                                  # image/pwg-raster: el documento entero en UN trabajo (A4, 300 dpi); probarlo en papel antes.
+#     ipp_pwg_type: srgb_8         # solo con image/pwg-raster: srgb_8 (color, por omisión) o sgray_8 (gris, pesa menos)
+#     ipp_busy_retry_s: 45         # hasta cuánto se repite una hoja si la impresora dice ocupada o no abre la conexión
+#     ipp_timeout_s: 120           # espera de la respuesta a cada trabajo; pasado eso, la hoja queda sin_respuesta
+#     espera_impresora_max_s: 60   # antes de cada trabajo, cuánto se espera sin mandar nada si imprime otra cosa o está
+#                                  # detenida (sin papel, atasco, tapa). 0: no se consulta, como antes.
+# <<<

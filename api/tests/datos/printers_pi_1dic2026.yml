@@ -1,0 +1,54 @@
+# Copia este archivo a api/config/printers.yml y ajusta los valores.
+# `device` es la ruta del puerto USB dentro del contenedor. Por defecto el
+# kernel crea /dev/usb/lp0, /dev/usb/lp1, etc. Si agregas una regla udev (ver
+# scripts/99-impresoras-pos.rules.example) puedes usar un nombre persistente
+# como /dev/usb/xprinter-principal.
+
+printers:
+  - id: principal
+    name: "Xprinter XP-420B - Principal"
+    model: xp-420b
+    device: /dev/usb/xprinter
+    dots_per_mm: 8          # 203 dpi
+    default_width_mm: 100
+    default_height_mm: 60
+    default_gap_mm: 2
+    default_density: 8
+    default_speed: 4
+
+  # Ejemplo para una segunda impresora a futuro:
+  # - id: bodega
+  #   name: "Xprinter XP-420B - Bodega"
+  #   model: xp-420b
+  #   device: /dev/usb/pos8370
+  #   dots_per_mm: 8
+
+  - id: punto_de_venta
+    name: "POS-8370 - Punto de Venta"
+    model: pos-8370
+    protocol: escpos
+    device: /dev/usb/pos8370
+
+  - id: etiquetas_100x150       # 1-dic-2026: XP-410B con sensor de espacio (gap 3, alto 150). Antes avance fijo 153 de la POS-9200L: las tandas salían corridas
+    name: "XP-410B - Etiquetas 100x150"   # 26-nov-2026: reemplaza a la POS-9200L
+    model: xp-410b
+    protocol: tspl
+    device: mdl:XP-410B
+    check_paper: true             # 26-nov-2026: revisa papel antes y después de imprimir un PDF (PR #18)
+    dots_per_mm: 8
+    default_width_mm: 100
+    default_height_mm: 150
+    default_gap_mm: 3
+    default_density: 10
+    default_speed: 4
+
+  - id: brother
+    name: "Brother DCP-T720DW - Oficina"
+    model: dcp-t720dw
+    protocol: ipp
+    device: ipp://192.168.1.42:631/ipp/print
+
+# 1-dic-2026: opciones de la cola de /document de la Brother (README §9). Clave de nivel superior: el código anterior la ignora.
+colas_ipp:
+  brother:
+    ipp_format: image/jpeg     # directo a JPEG, sin los dos intentos (PDF y PostScript) que la Brother rechaza

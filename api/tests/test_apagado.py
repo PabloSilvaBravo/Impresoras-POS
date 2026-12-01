@@ -77,12 +77,13 @@ def servicio(tmp_path):
         salida.close()
 
 
-def _pedir_en_otro_hilo(url: str, pdf_url: str) -> dict:
+def _pedir_en_otro_hilo(url: str, pdf_url: str, usuario: str = "A") -> dict:
     caja: dict = {}
 
     def pedir():
         try:
-            caja["r"] = httpx.post(f"{url}/document/brother", json={"pdf_url": pdf_url, "requesting_user_name": "A"}, timeout=30)
+            caja["r"] = httpx.post(f"{url}/document/brother", json={"pdf_url": pdf_url, "requesting_user_name": usuario},
+                                   timeout=30)
         except httpx.HTTPError as e:
             caja["error"] = type(e).__name__
 
@@ -133,20 +134,26 @@ def test_al_apagar_el_documento_a_medias_termina_dentro_del_plazo(servicio):
 
 def test_al_apagar_lo_que_no_cabe_se_corta_a_los_segundos_desde_el_sigterm(servicio):
     """Sin el reloj desde el SIGTERM, la cola esperaba sus 90 s después de que uvicorn soltara las peticiones, y el SIGKILL de
-    Docker la cortaba sin registro. Aquí, con 2 s de plazo total, sale a los 2 s aunque el documento necesite más."""
+    Docker la cortaba sin registro. Aquí, con 2 s de plazo total, sale a los 2 s aunque el documento necesite más. Lo que seguía
+    en la cola responde servicio_detenido (1-dic-2026; antes impresora_no_responde, como si la Brother no contestara)."""
     imp, pdfs = ImpresoraFalsa(segundos_por_hoja=0.5), ServidorPDF()
     try:
-        pdfs.rutas["a"] = hacer_pdf(10, "A")
+        pdfs.rutas.update(a=hacer_pdf(10, "A"), b=hacer_pdf(1, "B"))
         p, url, registro = servicio(imp.uri, gracia=1, apagado_s=2)
         caja = _pedir_en_otro_hilo(url, pdfs.url("a"))
         _esperar(lambda: len(imp.aceptados) >= 1)
+        caja_b = _pedir_en_otro_hilo(url, pdfs.url("b"), "B")
+        _esperar(lambda: httpx.get(f"{url}/health", timeout=2).json()["colas"]["brother"]["esperando"] == 1)
         segundos = _apagar(p)
         caja["hilo"].join(5)
+        caja_b["hilo"].join(5)
         texto = registro.read_text(errors="replace")
         assert 1.5 <= segundos < 3.0, segundos
         assert "quedaron documentos sin terminar" in texto
         assert "El servicio se detuvo con el documento en curso" in texto
+        assert "doc 2: FALLA servicio_detenido" in texto and "impresora_no_responde" not in texto
         assert len(imp.aceptados) < 10
+        assert all(x["usuario"] == "A" for x in imp.pedidos)  # de B no salió nada
         assert len({x["job_name"] for x in imp.aceptados}) == len(imp.aceptados)  # ninguna hoja repetida
     finally:
         imp.cerrar()

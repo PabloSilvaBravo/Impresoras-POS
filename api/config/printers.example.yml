@@ -67,5 +67,7 @@ printers:
 #     ipp_busy_retry_s: 45         # hasta cuánto se repite una hoja si la impresora dice ocupada o no abre la conexión
 #     ipp_timeout_s: 120           # espera de la respuesta a cada trabajo; pasado eso, la hoja queda sin_respuesta
 #     espera_impresora_max_s: 60   # antes de cada trabajo, cuánto se espera sin mandar nada si imprime otra cosa o está
-#                                  # detenida (sin papel, atasco, tapa). 0: no se consulta, como antes.
+#                                  # detenida (sin papel, atasco, tapa); desde la hoja 2, 15 s más por cada copia de más.
+#                                  # Apagada o sin red no se espera: a la tercera consulta sin respuesta, impresora_no_responde.
+#                                  # 0: no se consulta, como antes.
 # <<<

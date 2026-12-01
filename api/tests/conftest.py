@@ -41,6 +41,8 @@ def pi(monkeypatch):
     monkeypatch.setattr(cola_ipp, "TIMEOUT_CONEXION_S", 1.0)
     monkeypatch.setattr(cola_ipp, "CONSULTA_CADA_S", 0.05)
     monkeypatch.setattr(cola_ipp, "CONSULTA_TIMEOUT_S", 1.0)
+    monkeypatch.setattr(cola_ipp, "CONSULTA_CONEXION_S", 1.0)
+    monkeypatch.setattr(cola_ipp, "CONSULTA_SIN_RESPUESTA_CADA_S", 0.1)
 
     class Pi:
         app = main.app

@@ -16,7 +16,8 @@ import pytest
 from app import cola_ipp, ipp_client
 from falsos import brother, cliente, documento, esperar_vacia, hacer_pdf, puerto_libre
 
-CLAVES_DETALLE = ["codigo", "paginas_total", "paginas_enviadas", "pagina_fallida", "resultado_desconocido", "mensaje"]
+CLAVES_DETALLE = ["codigo", "paginas_total", "paginas_enviadas", "pagina_fallida", "resultado_desconocido", "mensaje",
+                  "estado_impresora", "razones"]
 
 
 def correr(coro, tope: float = 20.0):
@@ -28,6 +29,12 @@ def detalle(r) -> tuple:
     d = r.json()["detail"]
     assert list(d) == CLAVES_DETALLE, d
     return d["codigo"], d["paginas_total"], d["paginas_enviadas"], d["pagina_fallida"], d["resultado_desconocido"]
+
+
+def impresora_de(r) -> tuple:
+    """estado_impresora y razones del detalle (campos estructurados de ocupada_agotada, 1-dic-2026)."""
+    d = r.json()["detail"]
+    return d["estado_impresora"], d["razones"]
 
 
 # ── La Brother ocupada o detenida: se espera sin mandar nada ───────────────
@@ -86,6 +93,7 @@ def test_sin_papel_todo_el_rato_es_ocupada_agotada_sin_mandar_nada(pi, impresora
     assert r.status_code == 503
     assert detalle(r) == ("ocupada_agotada", 2, 0, 1, False)
     assert "media-empty-error" in r.json()["detail"]["mensaje"]
+    assert impresora_de(r) == ("detenida", ["media-empty"])
     assert impresora.pedidos == []  # ni un byte del documento
     assert time.monotonic() - t0 < 3
 
@@ -102,24 +110,31 @@ def test_se_acaba_el_papel_despues_de_la_primera_hoja(pi, impresora, pdfs):
     r = correr(prueba())
     assert r.status_code == 503
     assert detalle(r) == ("ocupada_agotada", 3, 1, 2, True)
+    assert impresora_de(r) == ("detenida", ["media-empty"])
     assert impresora.orden() == ["A:dashboard-brother-p1"]
     assert len(impresora.pedidos) == 1  # la hoja 2 no se mandó a la impresora detenida
 
 
 def test_consulta_de_estado_sin_respuesta_es_impresora_no_responde(pi, impresora, pdfs, monkeypatch):
+    """La consulta conecta y no contesta: también cuenta como sin respuesta, y a la tercera seguida no se espera más."""
     monkeypatch.setattr(cola_ipp, "CONSULTA_TIMEOUT_S", 0.2)
     impresora.estado_por_defecto = ("colgar", 0.5)
-    pi.usar(brother(impresora.uri, ipp_format="image/jpeg", espera_impresora_max_s=0.8))
+    pi.usar(brother(impresora.uri, ipp_format="image/jpeg", espera_impresora_max_s=5.0))
     pdfs.rutas["a"] = hacer_pdf(1, "A")
 
     async def prueba():
         async with cliente(pi.app) as c:
-            return await documento(c, pdfs.url("a"), "A")
+            t0 = time.monotonic()
+            r = await documento(c, pdfs.url("a"), "A")
+            return r, time.monotonic() - t0
 
-    r = correr(prueba())
+    r, t = correr(prueba())
     assert r.status_code == 503
     assert detalle(r) == ("impresora_no_responde", 1, 0, 1, False)
-    assert impresora.pedidos == [] and len(impresora.consultas) >= 2
+    assert "no respondió a 3 consultas seguidas" in r.json()["detail"]["mensaje"]
+    assert impresora_de(r) == (None, [])
+    assert impresora.pedidos == [] and len(impresora.consultas) == 3
+    assert t < 2.5, t  # no los 5 s de espera_impresora_max_s
 
 
 def test_impresora_que_no_dice_su_estado_se_manda_como_antes(pi, impresora, pdfs, caplog):
@@ -188,6 +203,7 @@ def test_plazo_que_vence_en_la_cola_responde_al_vencer_y_nunca_se_manda(pi, impr
     assert (ra.status_code, rb.status_code, rc.status_code) == (200, 503, 200)
     assert detalle(rb)[0] == "ocupada_agotada" and detalle(rb)[2:] == (0, 1, False)
     assert "plazo de 1 s" in rb.json()["detail"]["mensaje"]
+    assert impresora_de(rb) == ("ocupada", [])
     assert 0.9 <= t_b < 1.5, t_b  # respondió al vencer, sin esperar que A terminara (unos 2 s)
     assert durante == {"brother": {"en_curso": True, "esperando": 1}}  # B ya salió de la cola, C sigue
     assert impresora.orden() == ["A:dashboard-brother-p1", "A:dashboard-brother-p2", "A:dashboard-brother-p3",
@@ -212,6 +228,7 @@ def test_plazo_que_vence_esperando_que_simon_termine(pi, impresora, pdfs):
     assert r.status_code == 503
     assert detalle(r) == ("ocupada_agotada", 2, 0, 1, False)
     assert "plazo de 1 s" in r.json()["detail"]["mensaje"] and "ocupada" in r.json()["detail"]["mensaje"]
+    assert impresora_de(r) == ("ocupada", [])
     assert 0.9 <= t < 1.6, t
     assert impresora.pedidos == []  # tampoco salió después, cuando la Brother quedó libre
 
@@ -231,6 +248,7 @@ def test_plazo_que_vence_mientras_baja_el_pdf(pi, impresora, pdfs):
     assert r.status_code == 503
     assert detalle(r)[0] == "ocupada_agotada" and detalle(r)[2] == 0 and detalle(r)[4] is False
     assert "seguía bajando" in r.json()["detail"]["mensaje"]
+    assert impresora_de(r) == (None, [])  # no fue la impresora: el PDF no estaba listo
     assert 0.9 <= t < 1.6, t
     assert impresora.pedidos == []
 
@@ -252,6 +270,7 @@ def test_plazo_corta_los_reintentos_por_ocupada_de_la_primera_hoja(pi, impresora
     assert r.status_code == 503
     assert detalle(r) == ("ocupada_agotada", 1, 0, 1, False)
     assert "plazo de 1 s" in r.json()["detail"]["mensaje"] and "0x0507" in r.json()["detail"]["mensaje"]
+    assert impresora_de(r) == ("ocupada", [])
     assert t < 1.2, t  # ni los 10 s de ipp_busy_retry_s ni la espera de 2 s pasado el plazo
     assert impresora.aceptados == [] and len(impresora.pedidos) == 1
 
@@ -444,6 +463,210 @@ def test_poppler_pegado_se_mata_al_vencer_su_tope(pi, impresora, pdfs, poppler_p
 def test_los_topes_son_los_acordados():
     assert (cola_ipp.BAJADA_MAX_S, cola_ipp.POPPLER_TIMEOUT_S, cola_ipp.PREPARACION_MAX_S, cola_ipp.CONSULTA_CADA_S) == \
         (30.0, 60, 90.0, 1.5)
+    # la Brother apagada: 3 consultas seguidas sin respuesta, cada 2,5 s y hasta 3 s para conectar (5 a 9 s); 15 s por copia
+    assert (cola_ipp.CONSULTAS_SIN_RESPUESTA, cola_ipp.CONSULTA_SIN_RESPUESTA_CADA_S, cola_ipp.CONSULTA_CONEXION_S,
+            cola_ipp.SEG_POR_COPIA) == (3, 2.5, 3.0, 15.0)
+
+
+# ── La Brother apagada o sin red: impresora_no_responde sin la espera larga ─
+
+def _contar_consultas(monkeypatch, demora: float = 0.0, falla: bool = False) -> list:
+    """Anota cuándo parte cada consulta de estado. demora: lo que tarda en volver; falla: no conecta (como la Brother apagada)."""
+    partidas = []
+    original = ipp_client.estado_impresora
+
+    async def estado(uri, **kw):
+        partidas.append(time.monotonic())
+        if demora:
+            await asyncio.sleep(demora)
+        if falla:
+            raise ipp_client.IPPSinConexion("ConnectError: [Errno 113] No route to host")
+        return await original(uri, **kw)
+
+    monkeypatch.setattr(ipp_client, "estado_impresora", estado)
+    return partidas
+
+
+def test_brother_apagada_antes_de_la_primera_hoja_responde_a_la_tercera_consulta(pi, pdfs, monkeypatch):
+    """La Brother apagada o sin red no es una Brother ocupada: no se esperan los 60 s de espera_impresora_max_s ni el plazo del
+    pedido (65 s en el POS). A la tercera consulta seguida sin conexión, impresora_no_responde sin haber mandado nada."""
+    partidas = _contar_consultas(monkeypatch)
+    pi.usar(brother(f"ipp://127.0.0.1:{puerto_libre()}/ipp/print", ipp_format="image/jpeg", espera_impresora_max_s=60.0,
+                    ipp_busy_retry_s=45.0))
+    pdfs.rutas["a"] = hacer_pdf(2, "A")
+
+    async def prueba():
+        async with cliente(pi.app) as c:
+            t0 = time.monotonic()
+            r = await documento(c, pdfs.url("a"), "A", espera_max_s=65)
+            return r, time.monotonic() - t0
+
+    r, t = correr(prueba())
+    assert r.status_code == 503
+    assert detalle(r) == ("impresora_no_responde", 2, 0, 1, False)
+    assert "no respondió a 3 consultas seguidas" in r.json()["detail"]["mensaje"]
+    assert impresora_de(r) == (None, [])
+    assert len(partidas) == 3
+    assert t < 2, t  # antes: 60 s
+
+
+@pytest.mark.parametrize("demora,separacion", [(0.0, 0.25), (0.4, 0.4)])
+def test_consultas_sin_respuesta_parten_cada_tanto_desde_que_parte_la_anterior(pi, impresora, pdfs, monkeypatch, demora,
+                                                                                separacion):
+    """Tras una consulta sin respuesta, la siguiente parte CONSULTA_SIN_RESPUESTA_CADA_S después de que partió esa, o altiro si
+    tardó más. En la tienda (2,5 s y hasta 3 s para conectar): con la conexión rechazada responde a los 5 s; con la Brother
+    apagada, cuando la red tarda unos 3 s en decir que no está, a los 9 s."""
+    monkeypatch.setattr(cola_ipp, "CONSULTA_SIN_RESPUESTA_CADA_S", 0.25)
+    partidas = _contar_consultas(monkeypatch, demora=demora, falla=True)
+    pi.usar(brother(impresora.uri, ipp_format="image/jpeg", espera_impresora_max_s=10.0))
+    pdfs.rutas["a"] = hacer_pdf(1, "A")
+
+    async def prueba():
+        async with cliente(pi.app) as c:
+            return await documento(c, pdfs.url("a"), "A")
+
+    r = correr(prueba())
+    assert detalle(r) == ("impresora_no_responde", 1, 0, 1, False)
+    assert len(partidas) == 3
+    for a, b in zip(partidas, partidas[1:]):
+        assert separacion - 0.03 <= b - a < separacion + 0.15, [round(y - x, 3) for x, y in zip(partidas, partidas[1:])]
+    assert impresora.pedidos == []
+
+
+def test_una_respuesta_entre_medio_reinicia_la_cuenta(pi, impresora, pdfs):
+    """Son 3 consultas seguidas: si la Brother contesta (aunque sea ocupada) entre medio, la cuenta parte de nuevo."""
+    impresora.guion_estado = [("colgar", 0.05), ("colgar", 0.05), "ocupada", ("colgar", 0.05), ("colgar", 0.05)]
+    pi.usar(brother(impresora.uri, ipp_format="image/jpeg", espera_impresora_max_s=5.0))
+    pdfs.rutas["a"] = hacer_pdf(1, "A")
+
+    async def prueba():
+        async with cliente(pi.app) as c:
+            return await documento(c, pdfs.url("a"), "A")
+
+    r = correr(prueba())
+    assert r.status_code == 200, r.text
+    assert [c["accion"] for c in impresora.consultas] == ["colgar", "colgar", "ocupada", "colgar", "colgar", "normal"]
+    assert impresora.orden() == ["A:dashboard-brother-p1"]
+
+
+def test_brother_sin_red_despues_de_la_primera_hoja_se_espera_hasta_el_tope(pi, impresora, pdfs):
+    """Desde la hoja 2 no se corta a las 3 consultas: la hoja 1 ya está en la bandeja y cortar dejaría medio documento. Se espera
+    hasta el tope, como antes, y si la Brother vuelve el documento termina."""
+    impresora.guion_estado = ["normal"] + [("colgar", 0.05)] * 5
+    pi.usar(brother(impresora.uri, ipp_format="image/jpeg", espera_impresora_max_s=5.0))
+    pdfs.rutas["a"] = hacer_pdf(2, "A")
+
+    async def prueba():
+        async with cliente(pi.app) as c:
+            return await documento(c, pdfs.url("a"), "A")
+
+    r = correr(prueba())
+    assert r.status_code == 200, r.text
+    assert [c["accion"] for c in impresora.consultas][:7] == ["normal"] + ["colgar"] * 5 + ["normal"]
+    assert impresora.orden() == ["A:dashboard-brother-p1", "A:dashboard-brother-p2"]
+
+
+# ── estado_impresora y razones en ocupada_agotada ───────────────────────────
+
+def test_razones_base_sin_none_ni_sufijo_de_gravedad():
+    assert cola_ipp.razones_base(["media-empty-error", "none", "cover-open-report", "media-empty-warning", "Media-Jam",
+                                  "marker-supply-low-report", ""]) == ["media-empty", "cover-open", "media-jam",
+                                                                       "marker-supply-low"]
+    assert cola_ipp.razones_base(None) == [] and cola_ipp.razones_base(["none"]) == []
+
+
+def test_vence_en_la_cola_detras_de_la_brother_sin_papel_dice_detenida(pi, impresora, pdfs):
+    """El documento de adelante espera papel: el que vence en la cola dice detenida y por qué, no solo ocupada."""
+    impresora.detenida = ["media-empty-error", "media-needed-error"]
+    pi.usar(brother(impresora.uri, ipp_format="image/jpeg", espera_impresora_max_s=5.0))
+    pdfs.rutas.update(a=hacer_pdf(1, "A"), b=hacer_pdf(1, "B"))
+
+    async def prueba():
+        async with cliente(pi.app) as c:
+            ta = asyncio.create_task(documento(c, pdfs.url("a"), "A"))
+            await asyncio.sleep(0.05)
+            rb = await documento(c, pdfs.url("b"), "B", espera_max_s=1)
+            impresora.detenida.clear()  # repusieron el papel: A sale
+            return await ta, rb
+
+    ra, rb = correr(prueba())
+    assert ra.status_code == 200, ra.text
+    assert detalle(rb) == ("ocupada_agotada", 1, 0, 1, False)
+    assert impresora_de(rb) == ("detenida", ["media-empty", "media-needed"])
+    assert "detrás del documento 1" in rb.json()["detail"]["mensaje"] and "detenida" in rb.json()["detail"]["mensaje"]
+    assert impresora.orden() == ["A:dashboard-brother-p1"]
+
+
+# ── Copias: el tope de espera de la hoja 2 en adelante sube con ellas ───────
+
+def test_dos_hojas_y_cuatro_copias_la_hoja_2_espera_las_copias_de_la_1(pi, impresora, pdfs, monkeypatch):
+    """La Brother imprime las 4 copias de la hoja 1 antes de quedar libre. Con el tope de siempre la hoja 2 quedaba
+    ocupada_agotada con la hoja 1 ya en la bandeja; ahora el tope de la hoja 2 es espera_impresora_max_s + 3 x SEG_POR_COPIA."""
+    monkeypatch.setattr(cola_ipp, "SEG_POR_COPIA", 0.4)
+    impresora.segundos_por_hoja = 0.3  # por copia: la hoja 1 con 4 copias la deja imprimiendo 1,2 s
+    pi.usar(brother(impresora.uri, ipp_format="image/jpeg", espera_impresora_max_s=0.6))  # 0,6 + 3 x 0,4 = 1,8 s
+    pdfs.rutas["a"] = hacer_pdf(2, "A")
+
+    async def prueba():
+        async with cliente(pi.app) as c:
+            return await documento(c, pdfs.url("a"), "A", copies=4)
+
+    r = correr(prueba())
+    assert r.status_code == 200, r.text
+    assert impresora.orden() == ["A:dashboard-brother-p1", "A:dashboard-brother-p2"]
+    assert [p["copies"] for p in impresora.pedidos] == [4, 4]
+    assert [p["estado_al_llegar"] for p in impresora.pedidos] == ["idle", "idle"]  # la hoja 2 no llegó encima de las copias
+    assert r.json()["espera_impresora_s"] >= 1.0
+
+
+def test_las_copias_no_suben_el_tope_de_la_primera_hoja(pi, impresora, pdfs, monkeypatch):
+    """Antes de la primera hoja la espera es por otra cosa (Simón, o el documento anterior): el tope sigue siendo
+    espera_impresora_max_s, con o sin copias, y no sale nada."""
+    monkeypatch.setattr(cola_ipp, "SEG_POR_COPIA", 0.4)
+    pi.usar(brother(impresora.uri, ipp_format="image/jpeg", espera_impresora_max_s=0.6))
+    pdfs.rutas["a"] = hacer_pdf(2, "A")
+    impresora.trabajo_ajeno(1.5)
+
+    async def prueba():
+        async with cliente(pi.app) as c:
+            t0 = time.monotonic()
+            r = await documento(c, pdfs.url("a"), "A", copies=4)
+            return r, time.monotonic() - t0
+
+    r, t = correr(prueba())
+    assert detalle(r) == ("ocupada_agotada", 2, 0, 1, False)
+    assert impresora_de(r) == ("ocupada", [])
+    assert t < 1.2, t
+    assert impresora.pedidos == []
+
+
+# ── Al detener el servicio: servicio_detenido ───────────────────────────────
+
+def test_lo_que_queda_al_detener_el_servicio_responde_servicio_detenido(pi, impresora, pdfs):
+    """Al apagar, lo que no se mandó responde servicio_detenido con resultado_desconocido false: el documento en curso que
+    esperaba papel y el que esperaba su turno. Antes decía impresora_no_responde, como si la Brother no contestara."""
+    impresora.detenida = ["media-empty-error"]
+    pi.usar(brother(impresora.uri, ipp_format="image/jpeg", espera_impresora_max_s=10.0))
+    pdfs.rutas.update(a=hacer_pdf(2, "A"), b=hacer_pdf(1, "B"))
+
+    async def prueba():
+        async with cliente(pi.app) as c:
+            ta = asyncio.create_task(documento(c, pdfs.url("a"), "A"))
+            await asyncio.sleep(0.05)
+            tb = asyncio.create_task(documento(c, pdfs.url("b"), "B"))
+            await asyncio.sleep(0.4)  # A espera el papel y B su turno
+            durante = pi.colas.estado()
+            await pi.colas.drenar(0.2)
+            return durante, await ta, await tb
+
+    durante, ra, rb = correr(prueba())
+    assert durante == {"brother": {"en_curso": True, "esperando": 1}}
+    for r, total in ((ra, 2), (rb, 1)):
+        assert r.status_code == 503
+        assert detalle(r) == ("servicio_detenido", total, 0, None, False)
+        assert r.json()["detail"]["mensaje"] == "El servicio se detuvo antes de mandar el documento a la impresora"
+        assert impresora_de(r) == (None, [])
+    assert impresora.pedidos == []
 
 
 # ── Que nada se pierda ni se repita ─────────────────────────────────────────

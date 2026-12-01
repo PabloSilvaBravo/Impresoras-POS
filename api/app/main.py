@@ -38,7 +38,7 @@ _colas = cola_ipp.ColasIPP()   # 1-dic-2026: la cola de /document de cada impres
 #      «Exception in ASGI application» con un CancelledError, y el documento sigue en la cola. La cola trabaja durante todo este paso.
 #      Sin ese tope, uvicorn esperaba sin límite y el SIGKILL de los 100 s podía llegar antes del paso 2.
 #   2. Recién entonces corre _shutdown_drenar_colas: la cola sigue con lo que le queda hasta completar APAGADO_MAX_S desde el
-#      SIGTERM, y después se detiene: lo que seguía en espera responde impresora_no_responde (no se mandó) y una hoja en vuelo queda
+#      SIGTERM, y después se detiene: lo que seguía en espera responde servicio_detenido (no se mandó) y una hoja en vuelo queda
 #      sin_respuesta. Antes esperaba 90 s contados desde aquí, y con el paso 1 encima el SIGKILL la cortaba a medias.
 # Por eso el plazo de drenar se cuenta desde el SIGTERM (que se anota al llegar) y no desde que empieza el paso 2.
 try:
@@ -292,10 +292,13 @@ async def print_document(printer_id: str, spec: DocumentSpec) -> dict:
 
     1-dic-2026: pasa por la cola de la impresora (cola_ipp.py): un documento a la vez, en orden de llegada, sin rechazar por
     ocupada, y aunque quien llamó cuelgue el documento sale completo. Antes de cada hoja espera, sin mandar nada, mientras la
-    impresora imprime otra cosa o está detenida. Con espera_max_s, si la primera hoja no alcanza a salir en ese plazo, no se manda
-    nada (503 ocupada_agotada, resultado_desconocido false). Éxito: 200 como antes, más espera_cola_s, espera_impresora_s y
+    impresora imprime otra cosa o está detenida; si antes de la primera hoja no contesta 3 consultas seguidas (apagada o sin red),
+    503 impresora_no_responde sin haber mandado nada. Con espera_max_s, si la primera hoja no alcanza a salir en ese plazo, no se
+    manda nada (503 ocupada_agotada, resultado_desconocido false). Éxito: 200 como antes, más espera_cola_s, espera_impresora_s y
     reintentos. Falla: 503 (nunca 502, que Cloudflare tapa) con detail {codigo, paginas_total, paginas_enviadas, pagina_fallida,
-    resultado_desconocido, mensaje}. Con resultado_desconocido false se sabe que no salió nada del documento.
+    resultado_desconocido, mensaje, estado_impresora, razones}; las dos últimas dicen, con ocupada_agotada, si la impresora estaba
+    "ocupada" o "detenida" y por qué (media-empty, media-jam, cover-open). Con resultado_desconocido false se sabe que no salió nada
+    del documento.
 
     El servicio nunca cachea el PDF: cada impresión baja el PDF de nuevo.
     """

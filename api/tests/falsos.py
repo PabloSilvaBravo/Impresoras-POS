@@ -78,8 +78,8 @@ class ImpresoraFalsa:
     """Una impresora IPP de mentira, con un hilo por conexión (como la Brother, que acepta varias a la vez).
 
     Como la Brother medida el 1-dic-2026, no contesta un Print-Job mientras imprime el anterior: cada trabajo aceptado la deja
-    ocupada `segundos_por_hoja`, y el siguiente espera ese tiempo antes de su respuesta. `guion` son las respuestas para los
-    próximos Print-Job, en orden de llegada: "ok", "ocupada" (0x0507), "formato" (0x040A), "error" (0x0411),
+    ocupada `segundos_por_hoja` por cada copia que pide, y el siguiente espera ese tiempo antes de su respuesta. `guion` son las
+    respuestas para los próximos Print-Job, en orden de llegada: "ok", "ocupada" (0x0507), "formato" (0x040A), "error" (0x0411),
     ("colgar", s): no contesta y cierra a los s segundos. Sin guion contesta `por_defecto`, salvo los formatos de `rechaza` (0x040A).
 
     Get-Printer-Attributes, también como la Brother: contesta aunque esté imprimiendo, con printer-state 4 (processing) mientras
@@ -193,7 +193,8 @@ class ImpresoraFalsa:
             espera = 0.0
             if accion == "ok":
                 inicio = max(ahora, self._libre_desde)
-                self._libre_desde = inicio + self.segundos_por_hoja
+                copias = a.get("copies") if isinstance(a.get("copies"), int) and a.get("copies") > 0 else 1
+                self._libre_desde = inicio + self.segundos_por_hoja * copias   # imprime todas las copias antes de quedar libre
                 espera = inicio - ahora
                 self._job_id += 1
                 job_id = self._job_id

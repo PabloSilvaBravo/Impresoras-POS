@@ -48,8 +48,10 @@ class PrinterConfig:
     #   ipp_busy_retry_s: hasta cuántos segundos se repite una hoja si la impresora dice ocupada (0x0507) o no abre la conexión.
     #   ipp_timeout_s: espera de la respuesta a cada trabajo. Pasado eso, la hoja queda sin_respuesta (pudo haber salido).
     #   espera_impresora_max_s: antes de cada trabajo se consulta el estado de la impresora (Get-Printer-Attributes) y se espera, sin
-    #               mandar nada, mientras esté imprimiendo otra cosa o detenida (sin papel, atasco, tapa). Hasta cuántos segundos.
-    #               0 = sin consulta, como antes del contrato v2.
+    #               mandar nada, mientras esté imprimiendo otra cosa o detenida (sin papel, atasco, tapa). Hasta cuántos segundos
+    #               (desde la hoja 2 de un documento con copias, 15 s más por cada copia de más). 0 = sin consulta, como antes del
+    #               contrato v2. Una impresora que no contesta no espera esto: antes de la primera hoja, a la tercera consulta
+    #               seguida sin respuesta es impresora_no_responde.
     ipp_format: str = "auto"
     ipp_pwg_type: str = "srgb_8"
     ipp_busy_retry_s: float = 45.0

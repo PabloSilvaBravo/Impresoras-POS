@@ -238,35 +238,64 @@ y el contenedor ve los dispositivos nuevos al reiniciar el servicio.
 ## 9. Documentos A4 por IPP: la cola de `POST /document/{id}`
 
 Desde el 1-dic-2026 cada impresora IPP (hoy la Brother DCP-T720DW) tiene su
-cola en la Pi (`api/app/cola_ipp.py`):
+cola en la Pi (`api/app/cola_ipp.py`), con el contrato v2 acordado con el
+dashboard ese mismo día:
 
-- Un documento a la vez, en orden de llegada. Nunca rechaza por estar
-  ocupada: el documento espera su turno.
+- Un documento a la vez, en orden de llegada. Nunca rechaza por estar ocupada:
+  el documento espera su turno.
 - Lo manda una tarea aparte de la petición. Si quien pidió cuelga (Cloudflare
   corta a los 100 s), el documento sale igual, completo. El turno se suelta
   recién cuando la impresora aceptó la última hoja.
-- El PDF se baja apenas llega la petición, mientras espera su turno. Si la
-  bajada falla, responde altiro, sin esperar turno ni ocupar la impresora.
+- El PDF se baja (y con `ipp_format` fijo se convierte) apenas llega la
+  petición, mientras espera su turno. Topes: la bajada entera 30 s, cada
+  `pdfinfo` y `pdftoppm` 60 s (se mata el proceso), y el turno espera la
+  preparación hasta 90 s. Si no alcanza, responde `bajada_fallida` o
+  `conversion_fallida` sin haber mandado nada y pasa al siguiente: la cola
+  nunca queda detenida por un documento.
+- Antes de cada trabajo (cada hoja, en JPEG) consulta el estado de la
+  impresora (Get-Printer-Attributes) y espera, sin mandarle nada, mientras
+  imprime otra cosa (`processing`: lo que manda Simón desde su computador, o la
+  hoja anterior del mismo documento) o está detenida (`stopped`: sin papel,
+  atasco, tapa abierta u otra razón). Consulta cada 1,5 s, hasta
+  `espera_impresora_max_s` (60 s). La Brother contesta esa consulta mientras
+  imprime (medido el 1-dic-2026).
+- Plazo del pedido (`espera_max_s`, opcional): si el documento no alcanzó a
+  mandar su primera hoja dentro de ese plazo, contado desde que llegó (por la
+  cola, por la preparación o por la impresora ocupada o detenida), no se manda
+  nada y responde `ocupada_agotada` con `resultado_desconocido: false`. Si vence
+  mientras espera en la cola, responde en ese momento y sale de la cola. Una vez
+  que salió la primera hoja el plazo ya se cumplió y el documento sigue hasta el
+  final: cortarlo dejaría medio documento en la bandeja.
 - Una hoja se repite solo si la impresora contesta ocupada
-  (`server-error-busy`, 0x0507) o no abre la conexión (no se mandó nada), con
-  esperas de 1, 2, 4, 8 y 15 s hasta `ipp_busy_retry_s`. Lo que la impresora
-  pudo haber aceptado no se repite: no hay hojas dobles.
-- `GET /health` muestra `colas`: por impresora, si hay un documento en curso
-  y cuántos esperan.
-- Al detener el contenedor (deploy, restart) espera hasta 90 s que la cola
-  termine (`stop_grace_period: 100s` en `docker-compose.yml`). La cola vive en
-  memoria: un solo proceso de uvicorn, nunca varios workers.
+  (`server-error-busy`, 0x0507; la Brother medida nunca lo hace) o no abre la
+  conexión (no se mandó nada), con esperas de 1, 2, 4, 8 y 15 s hasta
+  `ipp_busy_retry_s`. Lo que la impresora pudo haber aceptado no se repite: no
+  hay hojas dobles.
+- `GET /health` muestra `colas`: por impresora, si hay un documento en curso y
+  cuántos esperan.
+- La cola vive en memoria: un solo proceso de uvicorn, nunca varios workers.
 - El registro (`docker compose logs api | grep "IPP document"`) dice cuándo
-  llegó cada documento, cuánto esperó su turno, cada hoja con su job-id y cada
-  reintento, y el motivo de cada falla. Nunca escribe el enlace del PDF, solo
-  su host.
+  llegó cada documento, cuánto esperó su turno y a la impresora, cada hoja con
+  su job-id y cada reintento, y el motivo de cada falla. Nunca escribe el enlace
+  del PDF, solo su host (httpx quedó en WARNING: antes anotaba cada enlace con
+  su llave).
 
-Respuesta:
+### Pedido
+
+`POST /document/{id}` con `pdf_url`, `copies` (1 a 10), `requesting_user_name`,
+`document_format` (como antes) y, desde el contrato v2, `espera_max_s`: entero
+de 0 a 86400, opcional; sin él no hay plazo, como antes. Un valor que no es
+entero responde 422 sin encolar nada. La Pi anterior lo ignora.
+
+### Respuesta
 
 - Éxito: HTTP 200 como antes (`status`, `ipp_status`, `ipp_reason`, `bytes`,
   `copies`, `format` y, si se convirtió, `converted_from` y `pages`), más
-  `espera_cola_s` (segundos que esperó su turno) y `reintentos` (cuántas veces
-  se repitió una hoja por ocupada o sin conexión).
+  `espera_cola_s` (segundos que esperó su turno), `espera_impresora_s`
+  (segundos que esperó a la impresora antes de mandar, sumando todas sus hojas;
+  incluye lo que la Brother tarda en imprimir la hoja anterior del mismo
+  documento) y `reintentos` (cuántas veces se repitió una hoja por ocupada o
+  sin conexión).
 - Falla: HTTP 503, nunca 502 (Cloudflare tapa el detalle de un 502):
 
   ```json
@@ -274,31 +303,107 @@ Respuesta:
               "pagina_fallida": 2, "resultado_desconocido": true, "mensaje": "..."}}
   ```
 
-  `codigo`: `pagina_fallida` (la impresora rechazó una hoja, o no contestó
-  después de recibir datos), `ocupada_agotada`, `impresora_no_responde`,
-  `bajada_fallida` o `conversion_fallida`. Con `resultado_desconocido: false`
-  se sabe que no salió nada de ese documento. Con `true` alguna hoja pudo
-  haber salido: no reenviarlo sin mirar la bandeja.
+  | `codigo` | Qué pasó | `resultado_desconocido` |
+  |---|---|---|
+  | `pagina_fallida` | La impresora rechazó la hoja con un error IPP. | `false` si no había aceptado ninguna hoja, `true` si sí |
+  | `sin_respuesta` | La impresora recibió la hoja y no contestó dentro de `ipp_timeout_s` (o el servicio se detuvo con la hoja en vuelo). | siempre `true` |
+  | `ocupada_agotada` | Siguió imprimiendo otra cosa o detenida hasta `espera_impresora_max_s`, siguió contestando 0x0507 hasta `ipp_busy_retry_s`, o se acabó `espera_max_s` antes de la primera hoja. | `false` si no salió ninguna hoja, `true` si ya salió alguna |
+  | `impresora_no_responde` | La consulta de estado o la conexión no respondió hasta el tope (o el servicio se detuvo antes de mandarlo). | igual que la anterior |
+  | `bajada_fallida` | No se pudo bajar el PDF (o tardó más de 30 s). | `false` |
+  | `conversion_fallida` | No se pudo leer o convertir el PDF (o no estuvo listo en 90 s). | `false` |
 
-Opciones por impresora en `printers.yml` (sin ellas, los formatos quedan como
-antes):
+  `paginas_enviadas` cuenta las hojas que la impresora aceptó. Con
+  `resultado_desconocido: false` se sabe que no salió nada de ese documento y se
+  puede reintentar. Con `true` alguna hoja pudo haber salido: no reenviarlo sin
+  mirar la bandeja.
+
+### Opciones: `colas_ipp` en `printers.yml`
+
+Van en una clave de nivel superior, `colas_ipp`, nunca dentro de la lista
+`printers`. El código anterior (db39d6c, el que corría en la Pi el 1-dic-2026)
+revienta con una clave que no conoce dentro de una impresora (TypeError en
+`PrinterConfig(**item)`) e ignora una clave de afuera: así el mismo archivo
+sirve para desplegar y para volver atrás (lo prueba `tests/test_config.py` con
+el `config.py` de db39d6c y el `printers.yml` de la Pi). El código nuevo, además,
+ya no se cae con una clave desconocida dentro de una impresora: la anota en el
+registro y la ignora. Sin `colas_ipp`, todo como antes. Un cambio se aplica con
+`docker compose restart api`.
+
+```yaml
+colas_ipp:
+  brother:                 # el id de la impresora en printers
+    ipp_format: image/jpeg
+```
 
 | Clave | Por omisión | Qué hace |
 |-------|-------------|----------|
-| `ipp_format` | `auto` | `auto`: PDF, luego PostScript, luego JPEG (un trabajo por hoja). `image/jpeg`: directo a JPEG, sin los dos intentos que la Brother rechaza. `image/pwg-raster`: el documento entero en un solo trabajo, así nada de otro computador se mete entre sus hojas. |
+| `ipp_format` | `auto` | `auto`: PDF, luego PostScript, luego JPEG (un trabajo por hoja). `image/jpeg`: directo a JPEG (el mismo JPEG de la cascada: 200 dpi, calidad 92), convertido mientras espera su turno, sin los dos intentos que la Brother rechaza. `image/pwg-raster`: el documento entero en un solo trabajo, así nada de otro computador se mete entre sus hojas. |
 | `ipp_pwg_type` | `srgb_8` | Solo con `image/pwg-raster`: `srgb_8` (color) o `sgray_8` (gris, pesa la mitad o menos). |
-| `ipp_busy_retry_s` | `45` | Hasta cuántos segundos se repite una hoja ocupada o sin conexión. |
-| `ipp_timeout_s` | `120` | Espera de la respuesta a cada trabajo (antes 30 s). La Brother no contesta un trabajo mientras imprime el anterior. |
+| `espera_impresora_max_s` | `60` | Antes de cada trabajo, hasta cuántos segundos se espera sin mandar nada mientras la impresora imprime otra cosa o está detenida. `0`: no se consulta el estado, como antes del contrato v2. |
+| `ipp_busy_retry_s` | `45` | Hasta cuántos segundos se repite una hoja ocupada (0x0507) o sin conexión. |
+| `ipp_timeout_s` | `120` | Espera de la respuesta a cada trabajo; pasado eso, la hoja queda `sin_respuesta`. |
 
-El código anterior al 1-dic-2026 no conoce estas claves y no arranca con
-ellas: se agregan después de desplegar este código y se sacan antes de volver
-atrás. Un cambio en `printers.yml` se aplica con `docker compose restart api`.
+Para partir: solo `ipp_format: image/jpeg` en la Brother, lo demás por
+omisión. `image/pwg-raster` (`api/app/pwg_raster.py`) no necesita nada nuevo en
+la imagen: dibuja cada página con pdftoppm a 300 dpi y la comprime en Python. Su
+salida es igual byte a byte a la de libcups (las pruebas lo comparan en macOS) y
+CUPS (`ippeveprinter` con `ippevepcl`) la lee entera. Viene apagado: antes de
+dejarlo, probarlo en papel con una hoja.
 
-`image/pwg-raster` (`api/app/pwg_raster.py`) no necesita nada nuevo en la
-imagen: dibuja cada página con pdftoppm a 300 dpi y la comprime en Python. Su
-salida es igual byte a byte a la de libcups (las pruebas lo comparan en
-macOS) y CUPS (`ippeveprinter` con `ippevepcl`) la lee entera. Viene apagado:
-antes de dejarlo, probarlo en papel con una hoja.
+Con JPEG (una hoja por trabajo y la espera entre hojas, mientras la Brother
+imprime la anterior unos 9 s), un trabajo que alguien mande directo a la
+Brother en ese rato puede quedar entre dos hojas del mismo documento, y si dura
+más que `espera_impresora_max_s` el documento se corta ahí (`ocupada_agotada`
+con `resultado_desconocido: true`). Solo `image/pwg-raster` lo evita del todo.
+
+### Desplegar y volver atrás
+
+En la Pi, en un momento sin documentos en curso:
+
+```bash
+cd ~/Impresoras-POS
+curl -s localhost:8000/health                      # colas: {} o en_curso false y esperando 0
+cp api/config/printers.yml api/config/printers.yml.bak-$(date +%Y%m%d-%H%M%S)-cola
+grep -q '^colas_ipp:' api/config/printers.yml || \
+  printf '\ncolas_ipp:\n  brother:\n    ipp_format: image/jpeg\n' >> api/config/printers.yml
+git fetch origin && git checkout feat/cola-brother  # o la rama de producción, ya con esto mezclado
+docker compose up -d --force-recreate --build      # imagen nueva: CMD con --timeout-graceful-shutdown 90
+curl -s localhost:8000/health
+docker compose logs --since 5m api | grep -E "printers.yml|Traceback" || echo "sin avisos"
+```
+
+`colas_ipp` se puede agregar antes o después del código: el anterior la ignora.
+Para volver atrás, también sin documentos en curso:
+
+```bash
+cd ~/Impresoras-POS
+git checkout claude/setup-raspberry-pi-n6NSD        # o: git checkout db39d6c
+docker compose up -d --force-recreate --build
+```
+
+`colas_ipp` puede quedar en `printers.yml`: db39d6c arranca igual.
+
+### Al detener el contenedor
+
+Medido el 1-dic-2026 con uvicorn 0.32. Docker manda SIGTERM y, si el proceso
+sigue vivo a los 100 s (`stop_grace_period: 100s`), SIGKILL, sin registro. Lo
+que pasa antes, en orden:
+
+1. uvicorn deja de aceptar conexiones y espera las peticiones en curso, también
+   las de quien ya colgó (uvicorn no cancela una petición cuando el cliente se
+   va, y un `/document` espera su documento), hasta 90 s
+   (`--timeout-graceful-shutdown 90` en el CMD del Dockerfile). Pasado eso las
+   cancela: quien siga conectado recibe un 500 (para el dashboard, sin
+   confirmar) y el documento sigue en la cola. La cola trabaja durante todo este
+   paso.
+2. La app espera que la cola termine lo que tiene hasta completar 95 s desde el
+   SIGTERM (`APAGADO_MAX_S`) y la detiene: lo que seguía en espera responde
+   `impresora_no_responde` (no se mandó) y una hoja en vuelo queda
+   `sin_respuesta`.
+
+Antes no había tope en el paso 1 y el paso 2 esperaba 90 s contados desde que
+empezaba: con un `/document` abierto, el SIGKILL de los 100 s llegaba antes o a
+mitad del paso 2. Con la cola vacía se detiene igual de rápido que siempre.
 
 ### Pruebas (sin papel)
 
@@ -308,7 +413,9 @@ python3.12 -m venv .venv
 cd api && ../.venv/bin/pytest
 ```
 
-Usan una impresora IPP falsa en 127.0.0.1 que, como la Brother, no contesta un
-trabajo mientras imprime el anterior. Necesitan poppler (`pdftoppm`,
-`pdfinfo`, `pdftops`).
-
+Usan una impresora IPP falsa en 127.0.0.1 que se porta como la Brother: no
+contesta un trabajo mientras imprime el anterior, contesta su estado (`idle`,
+`processing`, `stopped` con `media-empty-error`), y puede quedar ocupada con un
+trabajo ajeno o sin papel a mitad de un documento. `tests/test_apagado.py`
+arranca uvicorn con el CMD del Dockerfile y le manda SIGTERM. Necesitan poppler
+(`pdftoppm`, `pdfinfo`, `pdftops`).

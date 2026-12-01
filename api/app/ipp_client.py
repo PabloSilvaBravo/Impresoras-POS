@@ -14,6 +14,7 @@ Referencias:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import struct
 import time
@@ -38,6 +39,11 @@ STATUS_OK_ATTRIBUTES_OR_VALUES  = 0x0002
 STATUS_CLIENT_ERROR_BAD_REQUEST = 0x0400
 STATUS_DOCUMENT_FORMAT_NOT_SUPPORTED = 0x040A
 STATUS_SERVER_ERROR_BUSY        = 0x0507
+
+# printer-state (RFC 8011 §5.4.11)
+PRINTER_STATE_IDLE       = 3
+PRINTER_STATE_PROCESSING = 4
+PRINTER_STATE_STOPPED    = 5
 
 # Delimiter tags
 TAG_OPERATION_ATTRS = 0x01
@@ -166,9 +172,10 @@ _IPP_STATUS_NAMES = {
 }
 
 
-def _parse_job_attributes(data: bytes) -> dict:
-    """job-id, job-state y job-state-reasons de la respuesta a un Print-Job, lo que venga. Solo para el registro: nunca lanza."""
-    out: dict = {}
+def _leer_atributos(data: bytes) -> dict[str, list]:
+    """Los atributos de una respuesta IPP: nombre → valores (int para integer y enum, bool, texto para keyword, name, text, uri y
+    parecidos; lo demás se salta). Un valor sin nombre es otro valor del atributo anterior. Nunca lanza: lo que no se entiende se corta."""
+    out: dict[str, list] = {}
     try:
         i, nombre = 8, None
         while i < len(data):
@@ -186,14 +193,52 @@ def _parse_job_attributes(data: bytes) -> dict:
             vlen = struct.unpack(">H", data[i:i + 2])[0]
             i += 2
             valor = data[i:i + vlen]
+            if len(valor) != vlen:
+                break
             i += vlen
-            if nombre in ("job-id", "job-state") and tag in (TAG_INTEGER, TAG_ENUM) and vlen == 4:
-                out.setdefault(nombre, struct.unpack(">i", valor)[0])
-            elif nombre == "job-state-reasons" and tag == TAG_KEYWORD:
+            if nombre is None:
+                continue
+            if tag in (TAG_INTEGER, TAG_ENUM) and vlen == 4:
+                out.setdefault(nombre, []).append(struct.unpack(">i", valor)[0])
+            elif tag == TAG_BOOLEAN and vlen == 1:
+                out.setdefault(nombre, []).append(bool(valor[0]))
+            elif 0x41 <= tag <= 0x49:
                 out.setdefault(nombre, []).append(valor.decode("utf-8", "replace"))
     except (struct.error, IndexError):
         pass
     return out
+
+
+def _parse_job_attributes(data: bytes) -> dict:
+    """job-id, job-state y job-state-reasons de la respuesta a un Print-Job, lo que venga. Solo para el registro: nunca lanza."""
+    attrs = _leer_atributos(data)
+    out: dict = {}
+    for nombre in ("job-id", "job-state"):
+        enteros = [v for v in attrs.get(nombre, []) if type(v) is int]
+        if enteros:
+            out[nombre] = enteros[0]
+    razones = [v for v in attrs.get("job-state-reasons", []) if isinstance(v, str)]
+    if razones:
+        out["job-state-reasons"] = razones
+    return out
+
+
+def _build_get_printer_attributes_request(printer_uri: str, *, request_id: int = 1) -> bytes:
+    """Get-Printer-Attributes que pide solo el estado: printer-state, printer-state-reasons y printer-state-message."""
+    pedidos = (b"printer-state", b"printer-state-reasons", b"printer-state-message")
+    return (
+        IPP_VERSION
+        + struct.pack(">H", OP_GET_PRINTER_ATTRIBUTES)
+        + struct.pack(">I", request_id)
+        + bytes([TAG_OPERATION_ATTRS])
+        + _attr(TAG_CHARSET,  b"attributes-charset",          b"utf-8")
+        + _attr(TAG_LANGUAGE, b"attributes-natural-language", b"en")
+        + _attr(TAG_URI,      b"printer-uri",                 printer_uri.encode("ascii"))
+        + _attr(TAG_NAME,     b"requesting-user-name",        b"impresoras-pos")
+        + _attr(TAG_KEYWORD,  b"requested-attributes",        pedidos[0])
+        + b"".join(_attr(TAG_KEYWORD, b"", p) for p in pedidos[1:])
+        + bytes([TAG_END_ATTRS])
+    )
 
 
 # ── Errores ─────────────────────────────────────────────────────────────────
@@ -312,6 +357,7 @@ async def enviar_trabajo(
 
     timeout es la espera de cada escritura y de la respuesta. La Brother no contesta un Print-Job mientras imprime la hoja
     anterior (medido el 1-dic-2026: hasta 12,7 s entre hojas de un mismo documento), así que esa espera es normal, no una falla.
+    Además, el pedido entero tiene un tope de 2 x timeout + timeout_conexion: una impresora que contesta de a gotas no lo estira.
     Cada llamada abre su propia conexión: un ConnectError quiere decir que no salió ningún byte.
     """
     request = _build_print_job_request(
@@ -327,14 +373,18 @@ async def enviar_trabajo(
 
     log.info(f"IPP Print-Job → {http_url} ({len(datos)} bytes {document_format}, {copies} copias, {job_name})")
     t0 = time.monotonic()
-    try:
+
+    async def _post() -> httpx.Response:
         async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=timeout_conexion), verify=False) as client:
-            response = await client.post(http_url, content=request, headers=headers)
+            return await client.post(http_url, content=request, headers=headers)
+
+    try:
+        response = await asyncio.wait_for(_post(), 2 * timeout + timeout_conexion)
     except (httpx.ConnectError, httpx.ConnectTimeout) as e:
         raise IPPSinConexion(f"{type(e).__name__}: {e}") from e
     except (httpx.UnsupportedProtocol, httpx.LocalProtocolError) as e:
         raise IPPError(f"No se pudo armar el pedido a la impresora: {type(e).__name__}: {e}") from e
-    except httpx.HTTPError as e:
+    except (httpx.HTTPError, asyncio.TimeoutError) as e:
         raise IPPResultadoDesconocido(f"{type(e).__name__} tras {time.monotonic() - t0:.1f} s") from e
     segundos = time.monotonic() - t0
 
@@ -363,4 +413,50 @@ async def enviar_trabajo(
         "copies": copies,
         "job_id": attrs.get("job-id"),
         "segundos": round(segundos, 2),
+    }
+
+
+async def estado_impresora(printer_uri: str, *, timeout: float = 5.0, timeout_conexion: float = 5.0) -> dict:
+    """
+    Get-Printer-Attributes con el estado de la impresora (1-dic-2026, contrato v2: se consulta antes de cada Print-Job).
+
+    Devuelve {"estado": 3 idle | 4 processing | 5 stopped | None si no lo dijo, "razones": printer-state-reasons sin "none",
+    "mensaje": printer-state-message o None}. Medido en la Brother el 1-dic-2026: contesta mientras imprime (processing) y dice
+    media-empty, media-jam o cover-open en printer-state-reasons. Esta misma consulta, contra la Brother de la tienda ese día:
+    0x0001 (no tiene printer-state-message), printer-state 3 y printer-state-reasons none, en 0,08 s.
+
+      IPPSinConexion           no se abrió la conexión.
+      IPPResultadoDesconocido  se abrió y no contestó a tiempo (timeout es la espera de cada escritura y de la respuesta).
+      IPPOcupada               contestó server-error-busy (0x0507).
+      IPPError                 contestó algo que no es un estado: un HTTP que no es 2xx, una respuesta que no es IPP o otro status de
+                               error (por ejemplo, una impresora que no tiene la operación).
+    """
+    request = _build_get_printer_attributes_request(printer_uri)
+    http_url = printer_uri.replace("ipp://", "http://", 1).replace("ipps://", "https://", 1)
+    t0 = time.monotonic()
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=timeout_conexion), verify=False) as client:
+            response = await client.post(http_url, content=request, headers={"Content-Type": "application/ipp"})
+    except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+        raise IPPSinConexion(f"{type(e).__name__}: {e}") from e
+    except (httpx.UnsupportedProtocol, httpx.LocalProtocolError) as e:
+        raise IPPError(f"No se pudo armar la consulta a la impresora: {type(e).__name__}: {e}") from e
+    except httpx.HTTPError as e:
+        raise IPPResultadoDesconocido(f"{type(e).__name__} tras {time.monotonic() - t0:.1f} s") from e
+    if not response.is_success:
+        raise IPPError(f"HTTP {response.status_code}")
+    status, reason = _parse_response_status(response.content)
+    if status < 0:
+        raise IPPError(f"Respuesta IPP inválida: {reason}")
+    if status == STATUS_SERVER_ERROR_BUSY:
+        raise IPPOcupada(f"{reason} (0x{status:04X})", status=status)
+    if status >= 0x0200:
+        raise IPPError(f"{reason} (0x{status:04X})", status=status)
+    attrs = _leer_atributos(response.content)
+    estados = [v for v in attrs.get("printer-state", []) if type(v) is int]
+    mensajes = [v for v in attrs.get("printer-state-message", []) if isinstance(v, str) and v.strip()]
+    return {
+        "estado": estados[0] if estados else None,
+        "razones": [v for v in attrs.get("printer-state-reasons", []) if isinstance(v, str) and v != "none"],
+        "mensaje": mensajes[0].strip()[:120] if mensajes else None,
     }

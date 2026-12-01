@@ -10,7 +10,7 @@ el esquema de PWG Raster: por línea, un byte de repetición de línea (0 a 255:
 que escribe libcups (cupsRasterInitPWGHeader + cupsRasterWriteHeader2 en modo PWG, CUPS 2.3.4): las pruebas lo comparan byte a
 byte y leen el resultado con el lector de libcups cuando está a mano (macOS).
 
-No necesita nada nuevo en la imagen de Docker. Solo lo usa ipp_format: image/pwg-raster en printers.yml, que viene apagado.
+No necesita nada nuevo en la imagen de Docker. Solo lo usa ipp_format: image/pwg-raster en colas_ipp de printers.yml, que viene apagado.
 """
 
 from __future__ import annotations
@@ -157,8 +157,16 @@ def desde_imagenes(paginas: list[Image.Image], *, tipo: str = "srgb_8", dpi: int
     return _armar([codificar_pagina(encajar(p, w, h, modo).tobytes(), w * bpp, h, bpp) for p in paginas], tipo, dpi, copias)
 
 
-def desde_pdf(pdf: bytes, paginas: int, *, tipo: str = "srgb_8", dpi: int = DPI, copias: int = 1) -> bytes:
-    """El PDF entero como un PWG Raster A4, dibujado una página a la vez (la memoria no crece con el largo del PDF)."""
+class Cancelada(Exception):
+    """Quien pidió la conversión ya no la espera (cancelado quedó marcado): se deja de dibujar entre una página y la siguiente."""
+
+
+def desde_pdf(pdf: bytes, paginas: int, *, tipo: str = "srgb_8", dpi: int = DPI, copias: int = 1, timeout: float | None = None,
+              cancelado=None) -> bytes:
+    """El PDF entero como un PWG Raster A4, dibujado una página a la vez (la memoria no crece con el largo del PDF).
+
+    timeout: tope de cada pdftoppm (pdf2image lo mata al vencer y lanza PDFPopplerTimeoutError). cancelado: un threading.Event; si
+    queda marcado, se lanza Cancelada antes de la página siguiente (la cola dejó de esperar este documento)."""
     from pdf2image import convert_from_bytes
 
     if tipo not in TIPOS:
@@ -168,7 +176,9 @@ def desde_pdf(pdf: bytes, paginas: int, *, tipo: str = "srgb_8", dpi: int = DPI,
     modo = "L" if bpp == 1 else "RGB"
     cuerpos = []
     for i in range(1, paginas + 1):
-        (img,) = convert_from_bytes(pdf, dpi=dpi, first_page=i, last_page=i, grayscale=(bpp == 1))
+        if cancelado is not None and cancelado.is_set():
+            raise Cancelada(f"conversión cancelada antes de la página {i} de {paginas}")
+        (img,) = convert_from_bytes(pdf, dpi=dpi, first_page=i, last_page=i, grayscale=(bpp == 1), timeout=timeout)
         cuerpos.append(codificar_pagina(encajar(img, w, h, modo).tobytes(), w * bpp, h, bpp))
         del img
     return _armar(cuerpos, tipo, dpi, copias)

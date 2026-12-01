@@ -143,8 +143,38 @@ def test_ocupada_y_luego_acepta_sin_duplicar(pi, impresora, pdfs, caplog):
 
 
 def test_conexion_rechazada_y_luego_abre(pi, pdfs):
+    """Desde el contrato v2 la consulta de estado es la que no conecta: se espera sin mandar nada y la hoja sale una vez."""
     puerto = puerto_libre()
-    pi.usar(brother(f"ipp://127.0.0.1:{puerto}/ipp/print", ipp_format="image/jpeg", ipp_busy_retry_s=3.0))
+    pi.usar(brother(f"ipp://127.0.0.1:{puerto}/ipp/print", ipp_format="image/jpeg", espera_impresora_max_s=3.0))
+    pdfs.rutas["a"] = hacer_pdf(2, "A")
+    caja: dict = {}
+    abrir = threading.Timer(0.25, lambda: caja.setdefault("imp", ImpresoraFalsa(puerto=puerto)))
+    abrir.start()
+
+    async def prueba():
+        async with cliente(pi.app) as c:
+            return await documento(c, pdfs.url("a"), "A")
+
+    try:
+        r = correr(prueba())
+    finally:
+        abrir.join()
+    imp = caja["imp"]
+    try:
+        assert r.status_code == 200, r.text
+        assert r.json()["reintentos"] == 0
+        assert r.json()["espera_impresora_s"] > 0  # esperó la consulta que no conectaba
+        assert imp.orden() == ["A:dashboard-brother-p1", "A:dashboard-brother-p2"]
+        assert len(imp.pedidos) == 2
+    finally:
+        imp.cerrar()
+
+
+def test_sin_consulta_de_estado_la_conexion_rechazada_se_reintenta_como_antes(pi, pdfs):
+    """espera_impresora_max_s 0: sin consulta; el reintento por conexión que no se abrió sigue como estaba."""
+    puerto = puerto_libre()
+    pi.usar(brother(f"ipp://127.0.0.1:{puerto}/ipp/print", ipp_format="image/jpeg", ipp_busy_retry_s=3.0,
+                    espera_impresora_max_s=0))
     pdfs.rutas["a"] = hacer_pdf(2, "A")
     caja: dict = {}
     abrir = threading.Timer(0.25, lambda: caja.setdefault("imp", ImpresoraFalsa(puerto=puerto)))
@@ -162,8 +192,9 @@ def test_conexion_rechazada_y_luego_abre(pi, pdfs):
     try:
         assert r.status_code == 200, r.text
         assert r.json()["reintentos"] >= 1
+        assert r.json()["espera_impresora_s"] == 0
         assert imp.orden() == ["A:dashboard-brother-p1", "A:dashboard-brother-p2"]
-        assert len(imp.pedidos) == 2
+        assert len(imp.pedidos) == 2 and imp.consultas == []
     finally:
         imp.cerrar()
 
@@ -224,19 +255,21 @@ def test_impresora_apagada_responde_503_impresora_no_responde(pi, pdfs):
 
 
 def test_sin_respuesta_tras_mandar_datos_no_se_repite(pi, impresora, pdfs):
+    """Contrato v2: la Brother recibió la hoja y no contestó en ipp_timeout_s: sin_respuesta, siempre resultado_desconocido."""
     impresora.guion = [("colgar", 1.0)]
     pi.usar(brother(impresora.uri, ipp_format="image/jpeg", ipp_timeout_s=0.3, ipp_busy_retry_s=5.0))
     pdfs.rutas["a"] = hacer_pdf(2, "A")
 
     async def prueba():
         async with cliente(pi.app) as c:
-            return await documento(c, pdfs.url("a"), "A")
+            return await documento(c, pdfs.url("a"), "A", espera_max_s=30)
 
     r = correr(prueba())
     assert r.status_code == 503
     d = r.json()["detail"]
+    assert list(d) == CLAVES_DETALLE
     assert (d["codigo"], d["paginas_total"], d["paginas_enviadas"], d["pagina_fallida"], d["resultado_desconocido"]) == \
-        ("pagina_fallida", 2, 0, 1, True)
+        ("sin_respuesta", 2, 0, 1, True)
     assert "puede haber salido" in d["mensaje"]
     assert len(impresora.pedidos) == 1  # ni la hoja 1 se repitió ni la 2 se mandó
 

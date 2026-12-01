@@ -1,21 +1,31 @@
-"""Cola de POST /document por impresora IPP (1-dic-2026).
+"""Cola de POST /document por impresora IPP (1-dic-2026; contrato v2 con el dashboard el mismo día).
 
 Medido en la Pi el 1-dic-2026: /document mandaba las hojas de un PDF apenas llegaba la petición, cada una como un Print-Job aparte
 y sin cola ni candado, así que dos documentos a la vez salían con las hojas intercaladas. Una hoja que fallaba cortaba las que
-seguían, sin reintento, y la respuesta era un 502 que Cloudflare tapa. Desde ahora:
+seguían, sin reintento, y la respuesta era un 502 que Cloudflare tapa. Medido en la Brother: nunca contesta server-error-busy
+(0x0507), retiene la respuesta de un Print-Job mientras imprime (hoja 1 mediana 0,95 s; hojas 2 en adelante mediana 9,4 s, máx.
+12,7 s) y sí contesta Get-Printer-Attributes mientras imprime (printer-state 3 idle, 4 processing, 5 stopped). Desde ahora:
 
 - Una cola por impresora, en orden de llegada, un documento a la vez. Nunca rechaza por estar ocupada: el documento espera su turno.
 - Lo manda el trabajador de la cola, una tarea aparte de la petición: si quien pidió cuelga (Cloudflare corta a los 100 s), el
   documento sale igual, completo. El turno se suelta recién cuando la impresora aceptó la última hoja, o cuando el documento falló.
-- El PDF se baja (y, con formato fijo, se convierte) apenas llega la petición, mientras espera su turno: un enlace firmado no vence
-  en la cola, y una bajada que falla responde altiro, sin esperar turno ni ocupar la impresora.
+- El PDF se baja (y, con formato fijo, se convierte) apenas llega la petición, mientras espera su turno. La bajada tiene un tope total
+  de 30 s, cada pdfinfo y pdftoppm uno de 60 s, y el turno espera la preparación hasta 90 s: si no está, responde bajada_fallida o
+  conversion_fallida (no salió nada) y pasa al siguiente. La cola nunca queda detenida por un documento.
+- Antes de cada Print-Job consulta el estado de la impresora y espera, sin mandar nada, mientras imprime otra cosa (por ejemplo,
+  lo que manda Simón desde su computador) o está detenida (sin papel, atasco, tapa), hasta espera_impresora_max_s (60 s).
+- espera_max_s del pedido (opcional): si el documento no alcanzó a mandar su primera hoja dentro de ese plazo, contado desde que
+  llegó, no se manda nada y responde ocupada_agotada con resultado_desconocido false. Si vence en la cola, responde en ese momento.
+  Una vez que salió la primera hoja, el documento sigue hasta el final (cortarlo dejaría medio documento en la bandeja).
 - Una hoja se repite solo si la impresora contesta server-error-busy (0x0507) o no abre la conexión (no se mandó nada), con esperas
   crecientes hasta ipp_busy_retry_s (45 s). Lo que la impresora pudo haber aceptado no se repite: nunca hay hojas dobles.
 - Las fallas responden 503 con detail = FallaDocumento.detalle() (codigo, paginas_total, paginas_enviadas, pagina_fallida,
-  resultado_desconocido, mensaje). El éxito, 200 como antes, más espera_cola_s y reintentos.
+  resultado_desconocido, mensaje). codigo: pagina_fallida (la impresora rechazó la hoja con un error IPP), sin_respuesta (la
+  impresora recibió la hoja y no contestó a tiempo: pudo haber salido), ocupada_agotada, impresora_no_responde, bajada_fallida o
+  conversion_fallida. El éxito, 200 como antes, más espera_cola_s, espera_impresora_s y reintentos.
 
 La cola vive en memoria, en el único proceso de uvicorn (como siempre: nunca correr con varios workers). Al apagar, main.py espera
-que se vacíe (drenar), y docker-compose le da el tiempo (stop_grace_period).
+que se vacíe (drenar) con lo que queda de los 95 s desde el SIGTERM.
 """
 
 from __future__ import annotations
@@ -23,7 +33,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import subprocess
+import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from io import BytesIO
 from urllib.parse import urlsplit
@@ -41,9 +53,22 @@ FORMATOS = ("auto", "image/jpeg", "image/pwg-raster")
 # intentos a los 0, 1, 3, 7, 15, 30 y 45 s.
 ESPERAS_S = (1.0, 2.0, 4.0, 8.0, 15.0)
 TIMEOUT_CONEXION_S = 5.0   # para abrir la conexión con la impresora; lo demás es ipp_timeout_s
-BAJADA_TIMEOUT_S = 15.0    # bajar el PDF, como antes
+BAJADA_TIMEOUT_S = 15.0    # cada lectura de la bajada del PDF, como antes
+BAJADA_MAX_S = 30.0        # la bajada entera: un servidor que manda de a gotas no la estira
+POPPLER_TIMEOUT_S = 60     # cada pdfinfo y cada pdftoppm (pdf2image mata el proceso al vencer)
+PREPARACION_MAX_S = 90.0   # lo que el turno espera que su documento termine de prepararse; si no, falla y pasa al siguiente
+CONSULTA_CADA_S = 1.5      # Get-Printer-Attributes mientras la impresora imprime otra cosa o está detenida
+CONSULTA_TIMEOUT_S = 5.0   # respuesta de cada consulta de estado
 JPEG_DPI = 200             # como antes
 PS_TIMEOUT_S = 30.0
+
+_ETAPAS = {
+    "bajando": "el PDF seguía bajando",
+    "leyendo": "el PDF se estaba leyendo",
+    "esperando_conversion": "el PDF esperaba que terminara de convertirse otro documento",
+    "convirtiendo": "el PDF se estaba convirtiendo",
+    "lista": "el PDF ya estaba listo",
+}
 
 _avisados: set[str] = set()
 
@@ -73,13 +98,22 @@ class FallaDocumento(Exception):
 
 
 class _Agotado(Exception):
-    """Una hoja que siguió ocupada o sin conexión hasta que se acabó su plazo de reintentos."""
+    """Una hoja que no se pudo mandar a tiempo: la impresora siguió ocupada, detenida o sin responder, o se acabó el plazo del pedido.
+    Nada de esa hoja llegó a la impresora."""
 
-    def __init__(self, ultimo: Exception, intentos: int, segundos: float):
-        super().__init__(str(ultimo))
-        self.ultimo = ultimo
-        self.intentos = intentos
-        self.segundos = segundos
+    def __init__(self, sin_conexion: bool, causa: str | None, *, por_plazo: int | None = None):
+        super().__init__(causa or "plazo")
+        self.sin_conexion = sin_conexion   # la impresora no respondió (impresora_no_responde); si no, ocupada_agotada
+        self.causa = causa                 # 'siguió detenida (media-empty-error) 60 s', 'no respondió en 60 s (41 consultas)'...
+        self.por_plazo = por_plazo         # espera_max_s, si fue el plazo del pedido el que se acabó; con causa None, solo eso
+
+
+@dataclass
+class _Avance:
+    reintentos: int = 0
+    enviadas: int = 0                 # hojas que la impresora aceptó
+    en_vuelo: bool = False            # un Print-Job salió y su respuesta no ha vuelto
+    espera_impresora: float = 0.0     # segundos esperando a la impresora ocupada o detenida, antes de mandar
 
 
 @dataclass(eq=False)
@@ -90,7 +124,13 @@ class Documento:
     llegada: float
     futuro: asyncio.Future
     origen: str
+    plazo: float | None = None        # time.monotonic() hasta el que puede salir su primera hoja (espera_max_s); None: sin plazo
     preparacion: asyncio.Task | None = None
+    etapa: str = "bajando"            # en qué va la preparación (_ETAPAS)
+    paginas: int = 0                  # se sabe al leer el PDF
+    cancelado: threading.Event = field(default_factory=threading.Event)  # corta una conversión que ya nadie espera
+    vencimiento: asyncio.TimerHandle | None = None
+    avance: _Avance | None = None
 
 
 @dataclass
@@ -100,14 +140,7 @@ class Preparado:
     partes: list[bytes] | None = None   # ya convertido al formato fijo: un JPEG por hoja, o un PWG Raster con todo
 
 
-@dataclass
-class _Avance:
-    reintentos: int = 0
-    enviadas: int = 0
-    ultimo: dict = field(default_factory=dict)
-
-
-# ── Opciones de printers.yml ────────────────────────────────────────────────
+# ── Opciones de printers.yml (colas_ipp) ────────────────────────────────────
 
 def _avisar_una_vez(clave: str, texto: str) -> None:
     if clave not in _avisados:
@@ -146,18 +179,50 @@ def _host(url: str) -> str:
         return "?"
 
 
+# ── El plazo del pedido (espera_max_s) ──────────────────────────────────────
+
+def _plazo_vigente(doc: Documento, avance: _Avance | None) -> float | None:
+    """El plazo cuenta hasta que sale la primera hoja: después el documento sigue hasta el final."""
+    if doc.plazo is None or (avance is not None and avance.enviadas > 0):
+        return None
+    return doc.plazo
+
+
+def _limite(doc: Documento, avance: _Avance | None, maximo: float) -> tuple[float, bool]:
+    """(segundos, es_el_plazo): cuánto se puede esperar algo antes de la primera hoja: maximo, o lo que le queda al plazo si es menos."""
+    plazo = _plazo_vigente(doc, avance)
+    if plazo is not None:
+        queda = plazo - time.monotonic()
+        if queda < maximo:
+            return max(0.0, queda), True
+    return maximo, False
+
+
+def _revisar_plazo(doc: Documento, avance: _Avance) -> None:
+    """Justo antes de mandar algo de un documento que todavía no saca ninguna hoja: si su plazo ya pasó, no se manda."""
+    plazo = _plazo_vigente(doc, avance)
+    if plazo is not None and time.monotonic() >= plazo:
+        raise _Agotado(False, None, por_plazo=doc.spec.espera_max_s)
+
+
 # ── Bajada y conversión (antes del turno) ───────────────────────────────────
 
 async def _bajar_pdf(doc: Documento) -> bytes:
-    try:
+    async def bajar() -> httpx.Response:
         async with httpx.AsyncClient(timeout=BAJADA_TIMEOUT_S, follow_redirects=True) as client:
             r = await client.get(doc.spec.pdf_url)
             r.raise_for_status()
-            pdf = r.content
+            return r
+
+    try:
+        r = await asyncio.wait_for(bajar(), BAJADA_MAX_S)
+    except asyncio.TimeoutError as e:
+        raise FallaDocumento("bajada_fallida", f"El PDF de {doc.origen} no terminó de bajar en {BAJADA_MAX_S:g} s") from e
     except httpx.HTTPStatusError as e:
         raise FallaDocumento("bajada_fallida", f"No se pudo bajar el PDF desde {doc.origen}: HTTP {e.response.status_code}") from e
     except Exception as e:  # httpx.HTTPError, InvalidURL, lo que sea: no se mandó nada a la impresora
         raise FallaDocumento("bajada_fallida", f"No se pudo bajar el PDF desde {doc.origen}: {type(e).__name__}") from e
+    pdf = r.content
     if not pdf or pdf[:4] != b"%PDF":
         log.warning(f"IPP document {doc.cfg.id} doc {doc.numero}: {doc.origen} no devolvió un PDF "
                     f"(content-type {r.headers.get('content-type')}, {len(pdf)} bytes, primeros {pdf[:16]!r})")
@@ -168,19 +233,22 @@ async def _bajar_pdf(doc: Documento) -> bytes:
 def _contar_paginas(pdf: bytes) -> int:
     from pdf2image import pdfinfo_from_bytes
 
-    n = int(pdfinfo_from_bytes(pdf).get("Pages", 0))
+    n = int(pdfinfo_from_bytes(pdf, timeout=POPPLER_TIMEOUT_S).get("Pages", 0))
     if n < 1:
         raise ValueError("el PDF no trae páginas")
     return n
 
 
-def _pdf_a_jpeg(pdf: bytes, paginas: int) -> list[bytes]:
-    """Cada página a JPEG como antes (200 dpi, calidad 92), una a la vez para que la memoria no crezca con el largo del PDF."""
+def _pdf_a_jpeg(pdf: bytes, paginas: int, cancelado: threading.Event | None = None) -> list[bytes]:
+    """Cada página a JPEG como antes (200 dpi, calidad 92), una a la vez para que la memoria no crezca con el largo del PDF.
+    Si cancelado queda marcado (la cola dejó de esperar este documento), se deja de convertir antes de la página siguiente."""
     from pdf2image import convert_from_bytes
 
     out = []
     for i in range(1, paginas + 1):
-        (img,) = convert_from_bytes(pdf, dpi=JPEG_DPI, first_page=i, last_page=i)
+        if cancelado is not None and cancelado.is_set():
+            raise pwg_raster.Cancelada(f"conversión cancelada antes de la página {i} de {paginas}")
+        (img,) = convert_from_bytes(pdf, dpi=JPEG_DPI, first_page=i, last_page=i, timeout=POPPLER_TIMEOUT_S)
         buf = BytesIO()
         img.convert("RGB").save(buf, format="JPEG", quality=92, optimize=True)
         out.append(buf.getvalue())
@@ -206,6 +274,8 @@ async def _pdf_a_ps(pdf: bytes) -> bytes:
 def _terminar_con_falla(doc: Documento, falla: FallaDocumento) -> None:
     if doc.futuro.done():
         return  # ya se respondió (por ejemplo, falló al bajar): no se registra dos veces
+    if doc.vencimiento is not None:
+        doc.vencimiento.cancel()
     log.warning(
         f"IPP document {doc.cfg.id} doc {doc.numero}: FALLA {falla.codigo}: {falla.mensaje} "
         f"(enviadas {falla.paginas_enviadas}/{falla.paginas_total}, hoja fallida {falla.pagina_fallida}, "
@@ -214,30 +284,44 @@ def _terminar_con_falla(doc: Documento, falla: FallaDocumento) -> None:
     doc.futuro.set_exception(falla)
 
 
+def _cancelar_preparacion(doc: Documento) -> None:
+    """Ya nadie espera la preparación: se corta la bajada y la conversión (en su hilo, antes de la página siguiente)."""
+    doc.cancelado.set()
+    if doc.preparacion is not None and not doc.preparacion.done():
+        doc.preparacion.cancel()
+
+
 async def _preparar(doc: Documento, conversiones: asyncio.Semaphore) -> Preparado | None:
     """Baja el PDF, cuenta sus páginas y, con formato fijo, lo convierte. Si falla, responde altiro y devuelve None."""
     try:
         t0 = time.monotonic()
+        doc.etapa = "bajando"
         pdf = await _bajar_pdf(doc)
         t_bajada = time.monotonic() - t0
+        doc.etapa = "leyendo"
         try:
             paginas = await asyncio.to_thread(_contar_paginas, pdf)
         except Exception as e:
             raise FallaDocumento("conversion_fallida", f"No se pudo leer el PDF: {type(e).__name__}") from e
+        doc.paginas = paginas
         fmt = formato(doc.cfg)
         partes = None
         t1 = time.monotonic()
         if fmt != "auto":
+            doc.etapa = "esperando_conversion"
             async with conversiones:
+                doc.etapa = "convirtiendo"
                 try:
                     if fmt == "image/jpeg":
-                        partes = await asyncio.to_thread(_pdf_a_jpeg, pdf, paginas)
+                        partes = await asyncio.to_thread(_pdf_a_jpeg, pdf, paginas, doc.cancelado)
                     else:
                         partes = [await asyncio.to_thread(
-                            pwg_raster.desde_pdf, pdf, paginas, tipo=tipo_pwg(doc.cfg), copias=doc.spec.copies)]
+                            pwg_raster.desde_pdf, pdf, paginas, tipo=tipo_pwg(doc.cfg), copias=doc.spec.copies,
+                            timeout=POPPLER_TIMEOUT_S, cancelado=doc.cancelado)]
                 except Exception as e:
                     raise FallaDocumento("conversion_fallida", f"No se pudo convertir el PDF a {fmt}: {type(e).__name__}",
                                          paginas_total=paginas) from e
+        doc.etapa = "lista"
         log.info(
             f"IPP document {doc.cfg.id} doc {doc.numero}: PDF de {len(pdf)} bytes y {paginas} pág. bajado en {t_bajada:.2f} s"
             + (f", convertido a {fmt} en {time.monotonic() - t1:.2f} s ({sum(len(p) for p in partes)} bytes)" if partes else "")
@@ -248,7 +332,8 @@ async def _preparar(doc: Documento, conversiones: asyncio.Semaphore) -> Preparad
         return None
     except Exception as e:  # nada se mandó todavía a la impresora
         log.exception(f"IPP document {doc.cfg.id} doc {doc.numero}: error inesperado al preparar")
-        _terminar_con_falla(doc, FallaDocumento("conversion_fallida", f"No se pudo preparar el PDF: {type(e).__name__}"))
+        _terminar_con_falla(doc, FallaDocumento("conversion_fallida", f"No se pudo preparar el PDF: {type(e).__name__}",
+                                                paginas_total=doc.paginas))
         return None
 
 
@@ -260,64 +345,139 @@ def _es_formato_no_soportado(e: Exception) -> bool:
     )
 
 
-async def _mandar(doc: Documento, avance: _Avance, datos: bytes, fmt: str, *, copies: int, job_name: str, etiqueta: str) -> dict:
-    """Un Print-Job. Lo repite solo si la impresora dijo ocupada o no abrió la conexión, hasta ipp_busy_retry_s.
-    Lanza ipp_client.IPPError (rechazo), ipp_client.IPPResultadoDesconocido o _Agotado."""
+async def _esperar_impresora(doc: Documento, avance: _Avance, etiqueta: str) -> None:
+    """Antes de cada Print-Job (contrato v2): consulta el estado (Get-Printer-Attributes) y espera, sin mandar nada, mientras la
+    impresora imprime otra cosa (processing) o está detenida (stopped: sin papel, atasco, tapa u otra razón), consultando cada
+    CONSULTA_CADA_S, hasta espera_impresora_max_s o, mientras no haya salido ninguna hoja del documento, hasta su plazo: lo que
+    llegue primero. Si se acaba lanza _Agotado. espera_impresora_max_s 0: sin consulta, como antes. Una impresora que no sabe decir
+    su estado (contesta un error a la consulta) se trata como antes: se manda sin esperar."""
     cfg = doc.cfg
-    plazo = _segundos(cfg.ipp_busy_retry_s, 45.0)
+    maximo = _segundos(cfg.espera_impresora_max_s, 60.0)
+    if maximo <= 0:
+        return
+    inicio = time.monotonic()
+    tope, es_plazo = _limite(doc, avance, maximo)
+    fin = inicio + tope
+    consultas = 0
+    while True:
+        consultas += 1
+        try:
+            e = await asyncio.wait_for(
+                ipp_client.estado_impresora(cfg.device, timeout=CONSULTA_TIMEOUT_S, timeout_conexion=TIMEOUT_CONEXION_S),
+                max(0.5, min(CONSULTA_TIMEOUT_S + TIMEOUT_CONEXION_S, fin - time.monotonic())))
+        except (ipp_client.IPPSinConexion, ipp_client.IPPResultadoDesconocido, asyncio.TimeoutError) as ex:
+            sin_conexion, motivo = True, "sin responder"
+            detalle = f"{type(ex).__name__}: {ex}" if str(ex) else type(ex).__name__
+        except ipp_client.IPPOcupada as ex:
+            sin_conexion, motivo, detalle = False, "ocupada (0x0507)", str(ex)
+        except ipp_client.IPPError as ex:
+            _avisar_una_vez(f"estado-{cfg.id}", f"IPP document {cfg.id}: la impresora no dice su estado ({ex}); se manda sin esperar")
+            return
+        else:
+            if e["estado"] not in (ipp_client.PRINTER_STATE_PROCESSING, ipp_client.PRINTER_STATE_STOPPED):
+                break  # idle, o un estado que no dijo: se manda
+            sin_conexion = False
+            razones = ", ".join(e["razones"])
+            if e["estado"] == ipp_client.PRINTER_STATE_PROCESSING:
+                motivo = "ocupada imprimiendo" + (f" ({razones})" if razones else "")
+            else:
+                motivo = f"detenida ({razones or e['mensaje'] or 'sin razón'})"
+            detalle = e["mensaje"] or ""
+        ahora = time.monotonic()
+        if consultas == 1:
+            log.info(f"IPP document {cfg.id} doc {doc.numero}: {etiqueta}: la impresora está {motivo}"
+                     + (f" [{detalle}]" if detalle else "")
+                     + f"; se espera sin mandar nada hasta {tope:.0f} s" + (" (plazo del pedido)" if es_plazo else ""))
+        if ahora >= fin:
+            log.warning(f"IPP document {cfg.id} doc {doc.numero}: {etiqueta}: la impresora siguió {motivo} "
+                        f"{ahora - inicio:.1f} s ({consultas} consultas); no se manda")
+            causa = (f"no respondió en {ahora - inicio:.0f} s ({consultas} consultas)" if sin_conexion
+                     else f"siguió {motivo} {ahora - inicio:.0f} s")
+            raise _Agotado(sin_conexion, causa, por_plazo=doc.spec.espera_max_s if es_plazo else None)
+        await asyncio.sleep(min(CONSULTA_CADA_S, fin - ahora))
+    if consultas > 1:
+        esperado = time.monotonic() - inicio
+        avance.espera_impresora += esperado
+        log.info(f"IPP document {cfg.id} doc {doc.numero}: {etiqueta}: la impresora quedó lista tras {esperado:.1f} s "
+                 f"({consultas} consultas)")
+
+
+async def _mandar(doc: Documento, avance: _Avance, datos: bytes, fmt: str, *, copies: int, job_name: str, etiqueta: str) -> dict:
+    """Un Print-Job, cuando la impresora está lista. Lo repite solo si la impresora dijo ocupada o no abrió la conexión, hasta
+    ipp_busy_retry_s (y, antes de la primera hoja, hasta el plazo del pedido). Lanza ipp_client.IPPError (rechazo),
+    ipp_client.IPPResultadoDesconocido (salió y no contestó) o _Agotado (no salió)."""
+    cfg = doc.cfg
+    plazo_ocupada = _segundos(cfg.ipp_busy_retry_s, 45.0)
     timeout = _segundos(cfg.ipp_timeout_s, 120.0) or 120.0
     primer_fallo = None
     intento = 0
     while True:
         intento += 1
+        await _esperar_impresora(doc, avance, etiqueta)
+        _revisar_plazo(doc, avance)
         t0 = time.monotonic()
+        avance.en_vuelo = True
         try:
             r = await ipp_client.enviar_trabajo(
                 cfg.device, datos, document_format=fmt, copies=copies, requesting_user=doc.spec.requesting_user_name,
                 job_name=job_name, timeout=timeout, timeout_conexion=TIMEOUT_CONEXION_S,
             )
         except (ipp_client.IPPOcupada, ipp_client.IPPSinConexion) as e:
+            avance.en_vuelo = False  # no lo tomó: se sabe que no salió
             if primer_fallo is None:
                 primer_fallo = t0
             transcurrido = time.monotonic() - primer_fallo
             espera = ESPERAS_S[min(intento - 1, len(ESPERAS_S) - 1)]
-            motivo = "impresora ocupada (0x0507)" if isinstance(e, ipp_client.IPPOcupada) else f"sin conexión con la impresora ({e})"
-            if transcurrido + espera > plazo:
-                log.warning(f"IPP document {cfg.id} doc {doc.numero}: {etiqueta}: {motivo}, intento {intento}; "
-                            f"se acabó el plazo de {plazo:g} s")
-                raise _Agotado(e, intento, transcurrido) from e
+            sin_conexion = isinstance(e, ipp_client.IPPSinConexion)
+            motivo = f"sin abrir la conexión ({e})" if sin_conexion else "ocupada (0x0507)"
+            causa = (f"no abrió la conexión en {transcurrido:.0f} s ({intento} intentos)" if sin_conexion
+                     else f"siguió ocupada (0x0507) {transcurrido:.0f} s ({intento} intentos)")
+            plazo = _plazo_vigente(doc, avance)
+            if plazo is not None and time.monotonic() + espera >= plazo:
+                log.warning(f"IPP document {cfg.id} doc {doc.numero}: {etiqueta}: impresora {motivo}, intento {intento}; "
+                            f"se acaba el plazo del pedido ({doc.spec.espera_max_s} s)")
+                raise _Agotado(sin_conexion, causa, por_plazo=doc.spec.espera_max_s) from e
+            if transcurrido + espera > plazo_ocupada:
+                log.warning(f"IPP document {cfg.id} doc {doc.numero}: {etiqueta}: impresora {motivo}, intento {intento}; "
+                            f"se acabó el plazo de {plazo_ocupada:g} s")
+                raise _Agotado(sin_conexion, causa) from e
             avance.reintentos += 1
-            log.warning(f"IPP document {cfg.id} doc {doc.numero}: {etiqueta}: {motivo}, intento {intento}; "
+            log.warning(f"IPP document {cfg.id} doc {doc.numero}: {etiqueta}: impresora {motivo}, intento {intento}; "
                         f"reintento en {espera:g} s")
             await asyncio.sleep(espera)
             continue
+        except ipp_client.IPPError:
+            avance.en_vuelo = False  # lo rechazó: no lo tomó
+            raise
+        avance.en_vuelo = False
         log.info(f"IPP document {cfg.id} doc {doc.numero}: {etiqueta}: OK en {time.monotonic() - t0:.2f} s "
                  f"(intento {intento}, job-id {r.get('job_id')}, {len(datos)} bytes {fmt})")
         return r
 
 
 def _falla(e: Exception, *, total: int, enviadas: int, hoja: int, que: str) -> FallaDocumento:
-    """La falla del contrato para la excepción de una hoja. que: 'la hoja 2 de 3' o 'el documento (3 hojas)'."""
+    """La falla del contrato para la excepción de una hoja. que: 'la hoja 2 de 3' o 'el documento (3 pág.)'."""
     salieron = f"; la impresora ya había aceptado {enviadas} de {total}" if enviadas else ""
     if isinstance(e, _Agotado):
-        if isinstance(e.ultimo, ipp_client.IPPOcupada):
-            codigo = "ocupada_agotada"
-            mensaje = f"La impresora siguió ocupada {e.segundos:.0f} s ({e.intentos} intentos) y no recibió {que}{salieron}"
+        codigo = "impresora_no_responde" if e.sin_conexion else "ocupada_agotada"
+        if e.causa is None:
+            mensaje = f"No alcanzó a salir dentro de su plazo de {e.por_plazo} s y no se mandó {que}"
+        elif e.por_plazo is not None:
+            mensaje = f"No alcanzó a salir dentro de su plazo de {e.por_plazo} s: la impresora {e.causa} y no recibió {que}"
         else:
-            codigo = "impresora_no_responde"
-            mensaje = f"La impresora no abrió la conexión en {e.segundos:.0f} s ({e.intentos} intentos) y no recibió {que}{salieron}"
+            mensaje = f"La impresora {e.causa} y no recibió {que}{salieron}"
         desconocido = enviadas > 0
     elif isinstance(e, ipp_client.IPPResultadoDesconocido):
-        codigo = "pagina_fallida"
-        mensaje = f"Sin respuesta de la impresora a {que} ({e}); puede haber salido{salieron}"
+        codigo = "sin_respuesta"
+        mensaje = f"La impresora recibió {que} y no contestó ({e}); puede haber salido{salieron}"
         desconocido = True
     elif isinstance(e, ipp_client.IPPError):
         codigo = "pagina_fallida"
         mensaje = f"La impresora rechazó {que}: {e}{salieron}"
         desconocido = enviadas > 0
     else:
-        codigo = "pagina_fallida"
-        mensaje = f"Error al mandar {que}: {type(e).__name__}{salieron}"
+        codigo = "sin_respuesta"
+        mensaje = f"Error al mandar {que}: {type(e).__name__}; puede haber salido{salieron}"
         desconocido = True
     return FallaDocumento(codigo, mensaje, paginas_total=total, paginas_enviadas=enviadas, pagina_fallida=hoja,
                           resultado_desconocido=desconocido)
@@ -353,6 +513,23 @@ async def _documento_entero(doc: Documento, avance: _Avance, datos: bytes, fmt: 
 def _publico(r: dict) -> dict:
     """Lo que la respuesta de /document traía antes (sin job_id ni segundos, que van al registro)."""
     return {k: r[k] for k in ("status", "ipp_status", "ipp_reason", "bytes", "copies") if k in r}
+
+
+async def _jpeg_en_el_turno(doc: Documento, avance: _Avance, prep: Preparado) -> list[bytes]:
+    """La cascada llegó a JPEG: convierte en el turno, con el mismo tope que la preparación (y el plazo del pedido, si queda menos)."""
+    limite, es_plazo = _limite(doc, avance, PREPARACION_MAX_S)
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(_pdf_a_jpeg, prep.pdf, prep.paginas, doc.cancelado), limite)
+    except asyncio.TimeoutError as e:
+        doc.cancelado.set()
+        if es_plazo:
+            raise FallaDocumento("ocupada_agotada", f"No alcanzó a salir dentro de su plazo de {doc.spec.espera_max_s} s: "
+                                 "el PDF se estaba convirtiendo a JPEG", paginas_total=prep.paginas, pagina_fallida=1) from e
+        raise FallaDocumento("conversion_fallida", f"El PDF no terminó de convertirse a JPEG en {PREPARACION_MAX_S:g} s",
+                             paginas_total=prep.paginas) from e
+    except Exception as e:
+        raise FallaDocumento("conversion_fallida", f"No se pudo convertir el PDF a JPEG: {type(e).__name__}",
+                             paginas_total=prep.paginas) from e
 
 
 async def _enviar(doc: Documento, prep: Preparado, avance: _Avance) -> dict:
@@ -391,11 +568,7 @@ async def _enviar(doc: Documento, prep: Preparado, avance: _Avance) -> dict:
             if not _es_formato_no_soportado(e):
                 raise
     log.info(f"IPP document {doc.cfg.id} doc {doc.numero}: impresora rechazó PostScript, convirtiendo a JPEG por página...")
-    try:
-        jpegs = await asyncio.to_thread(_pdf_a_jpeg, prep.pdf, prep.paginas)
-    except Exception as e:
-        raise FallaDocumento("conversion_fallida", f"No se pudo convertir el PDF a JPEG: {type(e).__name__}",
-                             paginas_total=prep.paginas) from e
+    jpegs = await _jpeg_en_el_turno(doc, avance, prep)
     return await _hojas(doc, avance, jpegs, "image/jpeg")
 
 
@@ -406,13 +579,14 @@ class ColaImpresora:
 
     def __init__(self, printer_id: str):
         self.printer_id = printer_id
-        self._pendientes: asyncio.Queue[Documento] = asyncio.Queue()
+        self._pendientes: deque[Documento] = deque()
+        self._hay = asyncio.Event()
         self._trabajador: asyncio.Task | None = None
         self.en_curso: Documento | None = None
         self._numero = 0
 
     def esperando(self) -> int:
-        return self._pendientes.qsize()
+        return sum(1 for d in self._pendientes if not d.futuro.done())
 
     def ocupada(self) -> bool:
         return self.en_curso is not None or self.esperando() > 0
@@ -424,51 +598,114 @@ class ColaImpresora:
                 log.error(f"cola {self.printer_id}: el trabajador se cayó ({self._trabajador.exception()!r}); se levanta otro")
             self._trabajador = asyncio.create_task(self._trabajar(), name=f"cola-{self.printer_id}")
         self._numero += 1
-        futuro = asyncio.get_running_loop().create_future()
+        loop = asyncio.get_running_loop()
+        futuro = loop.create_future()
         # Si quien pidió ya colgó nadie lee el resultado: se lee aquí para que asyncio no lo reclame en el registro.
         futuro.add_done_callback(lambda f: f.cancelled() or f.exception())
-        doc = Documento(numero=self._numero, cfg=cfg, spec=spec, llegada=time.monotonic(), futuro=futuro,
-                        origen=_host(spec.pdf_url))
+        llegada = time.monotonic()
+        doc = Documento(numero=self._numero, cfg=cfg, spec=spec, llegada=llegada, futuro=futuro, origen=_host(spec.pdf_url),
+                        plazo=None if spec.espera_max_s is None else llegada + spec.espera_max_s)
         delante = self.esperando() + (1 if self.en_curso is not None else 0)
-        log.info(f"IPP document → {cfg.id} doc {doc.numero} desde {doc.origen}, copias {spec.copies}, "
-                 f"formato {formato(cfg)}; delante en la cola: {delante}")
+        log.info(f"IPP document → {cfg.id} doc {doc.numero} desde {doc.origen}, copias {spec.copies}, formato {formato(cfg)}"
+                 + (f", plazo {spec.espera_max_s} s" if spec.espera_max_s is not None else "") + f"; delante en la cola: {delante}")
         doc.preparacion = asyncio.create_task(_preparar(doc, conversiones), name=f"preparar-{cfg.id}-{doc.numero}")
-        self._pendientes.put_nowait(doc)
+        if spec.espera_max_s is not None:
+            doc.vencimiento = loop.call_later(spec.espera_max_s, self._vencer_en_cola, doc)
+        self._pendientes.append(doc)
+        self._hay.set()
         return doc
+
+    def _vencer_en_cola(self, doc: Documento) -> None:
+        """Se acabó el plazo del pedido mientras esperaba su turno: sale de la cola sin mandar nada y responde en ese momento.
+        Al documento que ya tomó el trabajador no lo toca: ahí el plazo lo revisa el trabajador, antes de mandar cada cosa."""
+        if doc.futuro.done() or doc not in self._pendientes:
+            return
+        self._pendientes.remove(doc)
+        _cancelar_preparacion(doc)
+        en_curso = self.en_curso
+        _terminar_con_falla(doc, FallaDocumento(
+            "ocupada_agotada",
+            f"No alcanzó a salir dentro de su plazo de {doc.spec.espera_max_s} s: esperaba su turno en la cola"
+            + (f" detrás del documento {en_curso.numero}" if en_curso is not None else ""),
+            paginas_total=doc.paginas, pagina_fallida=1 if doc.paginas else None))
 
     async def _trabajar(self) -> None:
         while True:
-            doc = await self._pendientes.get()
+            if not self._pendientes:
+                self._hay.clear()
+                await self._hay.wait()
+                continue
+            doc = self._pendientes.popleft()
+            if doc.vencimiento is not None:
+                doc.vencimiento.cancel()  # desde aquí, el plazo lo revisa el trabajador
+            if doc.futuro.done():
+                continue  # ya respondido (falló al bajar o convertir): no ocupa la impresora
             try:
                 self.en_curso = doc
                 await self._atender(doc)
             except asyncio.CancelledError:
-                _terminar_con_falla(doc, FallaDocumento(
-                    "pagina_fallida", "El servicio se detuvo con el documento en curso; puede haber salido en parte",
-                    resultado_desconocido=True))
+                av = doc.avance
+                _cancelar_preparacion(doc)
+                if av is not None and (av.enviadas > 0 or av.en_vuelo):
+                    falla = FallaDocumento(
+                        "sin_respuesta", "El servicio se detuvo con el documento en curso; puede haber salido en parte",
+                        paginas_total=doc.paginas, paginas_enviadas=av.enviadas, pagina_fallida=av.enviadas + 1,
+                        resultado_desconocido=True)
+                else:
+                    falla = FallaDocumento("impresora_no_responde",
+                                           "El servicio se detuvo antes de mandar el documento a la impresora",
+                                           paginas_total=doc.paginas)
+                _terminar_con_falla(doc, falla)
                 raise
             except Exception as e:
                 log.exception(f"IPP document {self.printer_id} doc {doc.numero}: error inesperado")
-                _terminar_con_falla(doc, FallaDocumento(
-                    "pagina_fallida", f"Error interno al imprimir: {type(e).__name__}", resultado_desconocido=True))
+                av = doc.avance
+                if av is not None and (av.enviadas > 0 or av.en_vuelo):
+                    falla = FallaDocumento("sin_respuesta", f"Error interno al imprimir: {type(e).__name__}; puede haber salido",
+                                           paginas_total=doc.paginas, paginas_enviadas=av.enviadas,
+                                           pagina_fallida=av.enviadas + 1, resultado_desconocido=True)
+                else:
+                    falla = FallaDocumento("conversion_fallida", f"Error interno antes de mandar el documento: {type(e).__name__}",
+                                           paginas_total=doc.paginas)
+                _terminar_con_falla(doc, falla)
             finally:
                 self.en_curso = None
-                self._pendientes.task_done()
 
     async def _atender(self, doc: Documento) -> None:
         turno = time.monotonic()
         espera = turno - doc.llegada
+        avance = doc.avance = _Avance()
+        limite, es_plazo = _limite(doc, avance, PREPARACION_MAX_S)
         try:
-            prep = await doc.preparacion
+            prep = await asyncio.wait_for(asyncio.shield(doc.preparacion), limite)
+        except asyncio.TimeoutError:
+            # La preparación no alcanzó: no se manda nada y la cola sigue con el siguiente.
+            etapa = doc.etapa
+            _cancelar_preparacion(doc)
+            if es_plazo:
+                falla = FallaDocumento("ocupada_agotada",
+                                       f"No alcanzó a salir dentro de su plazo de {doc.spec.espera_max_s} s: {_ETAPAS.get(etapa, etapa)}",
+                                       paginas_total=doc.paginas, pagina_fallida=1 if doc.paginas else None)
+            elif etapa == "bajando":
+                falla = FallaDocumento("bajada_fallida",
+                                       f"El PDF de {doc.origen} no terminó de bajar en {limite:g} s desde su turno")
+            else:
+                falla = FallaDocumento("conversion_fallida",
+                                       f"El PDF no terminó de prepararse en {limite:g} s desde su turno ({_ETAPAS.get(etapa, etapa)})",
+                                       paginas_total=doc.paginas)
+            _terminar_con_falla(doc, falla)
+            return
         except asyncio.CancelledError:
             if asyncio.current_task().cancelling():
                 raise
-            prep = None  # se canceló solo la preparación (al apagar): no se manda
+            prep = None  # se canceló solo la preparación
         if prep is None or doc.futuro.done():
+            if not doc.futuro.done():
+                _terminar_con_falla(doc, FallaDocumento("conversion_fallida", "La preparación del PDF se canceló",
+                                                        paginas_total=doc.paginas))
             return  # falló al bajar o convertir: ya se respondió y no ocupa la impresora
         log.info(f"IPP document {doc.cfg.id} doc {doc.numero}: turno tras {espera:.1f} s en cola "
                  f"({prep.paginas} pág., formato {formato(doc.cfg)})")
-        avance = _Avance()
         try:
             r = await _enviar(doc, prep, avance)
         except FallaDocumento as f:
@@ -479,22 +716,27 @@ class ColaImpresora:
                                             que=f"la hoja {avance.enviadas + 1} de {prep.paginas}"))
             return
         r["espera_cola_s"] = round(espera, 2)
+        r["espera_impresora_s"] = round(avance.espera_impresora, 2)
         r["reintentos"] = avance.reintentos
         log.info(f"IPP document {doc.cfg.id} doc {doc.numero}: listo, {r.get('pages', prep.paginas)} pág. aceptadas en "
-                 f"{time.monotonic() - turno:.1f} s ({espera:.1f} s en cola, {avance.reintentos} reintentos)")
+                 f"{time.monotonic() - turno:.1f} s ({espera:.1f} s en cola, {avance.espera_impresora:.1f} s esperando a la "
+                 f"impresora, {avance.reintentos} reintentos)")
         if not doc.futuro.done():
             doc.futuro.set_result(r)
 
-    def detener(self) -> None:
-        """Al apagar: corta al trabajador y responde a lo que seguía en la cola (eso no se mandó)."""
+    def detener(self) -> asyncio.Task | None:
+        """Al apagar: corta al trabajador y responde a lo que seguía en la cola (eso no se mandó). Devuelve el trabajador cortado."""
+        trabajador = None
         if self._trabajador is not None and not self._trabajador.done():
             self._trabajador.cancel()
-        while not self._pendientes.empty():
-            doc = self._pendientes.get_nowait()
-            if doc.preparacion is not None and not doc.preparacion.done():
-                doc.preparacion.cancel()
+            trabajador = self._trabajador
+        while self._pendientes:
+            doc = self._pendientes.popleft()
+            _cancelar_preparacion(doc)
             _terminar_con_falla(doc, FallaDocumento(
-                "impresora_no_responde", "El servicio se detuvo antes de mandar el documento a la impresora"))
+                "impresora_no_responde", "El servicio se detuvo antes de mandar el documento a la impresora",
+                paginas_total=doc.paginas))
+        return trabajador
 
 
 class ColasIPP:
@@ -540,10 +782,11 @@ class ColasIPP:
             return
         fin = time.monotonic() + max_s
         if self.ocupadas():
-            log.info(f"apagando: se espera que las colas de /document terminen ({self.estado()})")
+            log.info(f"apagando: se espera hasta {max_s:.0f} s que las colas de /document terminen ({self.estado()})")
         while self.ocupadas() and time.monotonic() < fin:
             await asyncio.sleep(0.2)
         if self.ocupadas():
-            log.warning(f"apagando: quedaron documentos sin terminar tras {max_s:g} s: {self.estado()}")
-        for c in self._colas.values():
-            c.detener()
+            log.warning(f"apagando: quedaron documentos sin terminar tras {max_s:.0f} s: {self.estado()}")
+        cortados = [t for t in (c.detener() for c in self._colas.values()) if t is not None]
+        if cortados:
+            await asyncio.wait(cortados, timeout=2.0)

@@ -151,6 +151,8 @@ configuraste.
 - `POST /print/{printer_id}` — imprime una etiqueta estructurada.
 - `POST /print/{printer_id}/raw` — envía comandos TSPL crudos (útil para
   diseños avanzados).
+- `POST /document/{printer_id}` — baja un PDF (`pdf_url`) y lo imprime en una
+  impresora IPP (la Brother A4), por su cola. Ver la sección 9.
 
 Estructura de `POST /print/{printer_id}`:
 
@@ -230,3 +232,83 @@ y el contenedor ve los dispositivos nuevos al reiniciar el servicio.
 | Imprime caracteres raros | Confirma que la XP-420B está en modo **TSPL** (no ESC/POS). Algunos modelos se cambian por software con la utilidad del fabricante en Windows. |
 | Cambió `lp0` ↔ `lp1` tras reiniciar | Usa el symlink udev estable descrito en la sección 3. |
 | Permiso denegado al escribir al device | Revisa que el bootstrap haya instalado `/etc/udev/rules.d/99-impresoras-pos.rules` y reinicia. |
+
+---
+
+## 9. Documentos A4 por IPP: la cola de `POST /document/{id}`
+
+Desde el 1-dic-2026 cada impresora IPP (hoy la Brother DCP-T720DW) tiene su
+cola en la Pi (`api/app/cola_ipp.py`):
+
+- Un documento a la vez, en orden de llegada. Nunca rechaza por estar
+  ocupada: el documento espera su turno.
+- Lo manda una tarea aparte de la petición. Si quien pidió cuelga (Cloudflare
+  corta a los 100 s), el documento sale igual, completo. El turno se suelta
+  recién cuando la impresora aceptó la última hoja.
+- El PDF se baja apenas llega la petición, mientras espera su turno. Si la
+  bajada falla, responde altiro, sin esperar turno ni ocupar la impresora.
+- Una hoja se repite solo si la impresora contesta ocupada
+  (`server-error-busy`, 0x0507) o no abre la conexión (no se mandó nada), con
+  esperas de 1, 2, 4, 8 y 15 s hasta `ipp_busy_retry_s`. Lo que la impresora
+  pudo haber aceptado no se repite: no hay hojas dobles.
+- `GET /health` muestra `colas`: por impresora, si hay un documento en curso
+  y cuántos esperan.
+- Al detener el contenedor (deploy, restart) espera hasta 90 s que la cola
+  termine (`stop_grace_period: 100s` en `docker-compose.yml`). La cola vive en
+  memoria: un solo proceso de uvicorn, nunca varios workers.
+- El registro (`docker compose logs api | grep "IPP document"`) dice cuándo
+  llegó cada documento, cuánto esperó su turno, cada hoja con su job-id y cada
+  reintento, y el motivo de cada falla. Nunca escribe el enlace del PDF, solo
+  su host.
+
+Respuesta:
+
+- Éxito: HTTP 200 como antes (`status`, `ipp_status`, `ipp_reason`, `bytes`,
+  `copies`, `format` y, si se convirtió, `converted_from` y `pages`), más
+  `espera_cola_s` (segundos que esperó su turno) y `reintentos` (cuántas veces
+  se repitió una hoja por ocupada o sin conexión).
+- Falla: HTTP 503, nunca 502 (Cloudflare tapa el detalle de un 502):
+
+  ```json
+  {"detail": {"codigo": "ocupada_agotada", "paginas_total": 3, "paginas_enviadas": 1,
+              "pagina_fallida": 2, "resultado_desconocido": true, "mensaje": "..."}}
+  ```
+
+  `codigo`: `pagina_fallida` (la impresora rechazó una hoja, o no contestó
+  después de recibir datos), `ocupada_agotada`, `impresora_no_responde`,
+  `bajada_fallida` o `conversion_fallida`. Con `resultado_desconocido: false`
+  se sabe que no salió nada de ese documento. Con `true` alguna hoja pudo
+  haber salido: no reenviarlo sin mirar la bandeja.
+
+Opciones por impresora en `printers.yml` (sin ellas, los formatos quedan como
+antes):
+
+| Clave | Por omisión | Qué hace |
+|-------|-------------|----------|
+| `ipp_format` | `auto` | `auto`: PDF, luego PostScript, luego JPEG (un trabajo por hoja). `image/jpeg`: directo a JPEG, sin los dos intentos que la Brother rechaza. `image/pwg-raster`: el documento entero en un solo trabajo, así nada de otro computador se mete entre sus hojas. |
+| `ipp_pwg_type` | `srgb_8` | Solo con `image/pwg-raster`: `srgb_8` (color) o `sgray_8` (gris, pesa la mitad o menos). |
+| `ipp_busy_retry_s` | `45` | Hasta cuántos segundos se repite una hoja ocupada o sin conexión. |
+| `ipp_timeout_s` | `120` | Espera de la respuesta a cada trabajo (antes 30 s). La Brother no contesta un trabajo mientras imprime el anterior. |
+
+El código anterior al 1-dic-2026 no conoce estas claves y no arranca con
+ellas: se agregan después de desplegar este código y se sacan antes de volver
+atrás. Un cambio en `printers.yml` se aplica con `docker compose restart api`.
+
+`image/pwg-raster` (`api/app/pwg_raster.py`) no necesita nada nuevo en la
+imagen: dibuja cada página con pdftoppm a 300 dpi y la comprime en Python. Su
+salida es igual byte a byte a la de libcups (las pruebas lo comparan en
+macOS) y CUPS (`ippeveprinter` con `ippevepcl`) la lee entera. Viene apagado:
+antes de dejarlo, probarlo en papel con una hoja.
+
+### Pruebas (sin papel)
+
+```bash
+python3.12 -m venv .venv
+.venv/bin/pip install -r api/requirements.txt -r api/requirements-dev.txt
+cd api && ../.venv/bin/pytest
+```
+
+Usan una impresora IPP falsa en 127.0.0.1 que, como la Brother, no contesta un
+trabajo mientras imprime el anterior. Necesitan poppler (`pdftoppm`,
+`pdfinfo`, `pdftops`).
+

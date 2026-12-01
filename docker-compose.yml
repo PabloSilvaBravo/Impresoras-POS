@@ -3,8 +3,9 @@ services:
     build: ./api
     container_name: impresoras-api
     restart: unless-stopped
-    # 1-dic-2026: al detenerlo (deploy, restart) se espera que la cola de /document termine lo que tiene (main.py, DRENAR_MAX_S 90 s)
-    # en vez de cortarlo a los 10 s de siempre. Con la cola vacía se detiene igual de rápido que antes.
+    # 1-dic-2026: al detenerlo (deploy, restart), Docker manda SIGTERM y espera 100 s antes del SIGKILL, en vez de los 10 s de siempre.
+    # En ese tiempo uvicorn espera las peticiones abiertas (hasta 90 s, CMD del Dockerfile) y la cola de /document sigue con lo que
+    # tiene hasta los 95 s desde el SIGTERM (main.py, APAGADO_MAX_S). Con la cola vacía se detiene igual de rápido que antes.
     stop_grace_period: 100s
     ports:
       - "${API_PORT:-8000}:8000"

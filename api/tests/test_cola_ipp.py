@@ -321,10 +321,12 @@ def test_bajada_fallida_responde_altiro_sin_esperar_turno(pi, impresora, pdfs, c
     assert "HTTP 404" in r404.json()["detail"]["mensaje"]
     assert "no devolvió un PDF" in rhtml.json()["detail"]["mensaje"]
     assert impresora.orden() == ["A:dashboard-brother-p1", "A:dashboard-brother-p2", "A:dashboard-brother-p3"]
-    # el registro dice por qué falló, y nunca el enlace con su firma (la línea propia de httpx, de antes, sí lo trae)
+    # el registro dice por qué falló, y nunca el enlace con su firma
     texto = "\n".join(r.getMessage() for r in caplog.records if r.name.startswith("app."))
     assert "FALLA bajada_fallida" in texto
-    assert "SECRETO123" not in texto
+    # 1-dic-2026: tampoco la línea propia de httpx, que anotaba el enlace completo con su llave en INFO
+    todo = "\n".join(f"{r.name} {r.getMessage()}" for r in caplog.records)
+    assert "SECRETO123" not in todo, [m for m in todo.splitlines() if "SECRETO123" in m][:2]
 
 
 def test_pdf_roto_es_conversion_fallida(pi, impresora, pdfs):

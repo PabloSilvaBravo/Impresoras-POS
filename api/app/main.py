@@ -1,5 +1,8 @@
 import logging
 import os
+import signal
+import threading
+import time
 from typing import Literal
 
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, status
@@ -18,12 +21,55 @@ logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "info").upper(),
     format="%(asctime)s %(levelname)s %(name)s %(message)s",
 )
+# 1-dic-2026: httpx anota en INFO cada pedido con el enlace completo, y el enlace de un PDF del dashboard lleva su llave. Desde ahora
+# solo sus advertencias: el registro nombra el host del PDF y nunca el enlace.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 app = FastAPI(title="Impresoras POS", version="0.1.0")
 _manager = PrinterManager(load_printers())
 _expected_token = api_token()
 _colas = cola_ipp.ColasIPP()   # 1-dic-2026: la cola de /document de cada impresora IPP
-DRENAR_MAX_S = 90.0             # al apagar, lo que se espera a que la cola termine (docker-compose: stop_grace_period 100s)
+
+# Al detener el contenedor (deploy, restart), medido el 1-dic-2026 con uvicorn 0.32. Docker manda SIGTERM y, si el proceso sigue
+# vivo a los 100 s (stop_grace_period en docker-compose.yml), SIGKILL: ahí se corta todo, sin registro. Lo que pasa antes, en orden:
+#   1. uvicorn deja de aceptar conexiones y espera las peticiones en curso, también las de quien ya colgó (uvicorn no cancela una
+#      petición cuando el cliente se va, y un /document espera su documento), hasta --timeout-graceful-shutdown 90 (CMD del
+#      Dockerfile). Pasado eso las cancela: quien siga conectado recibe un 500 (para el dashboard, sin confirmar), el registro anota
+#      «Exception in ASGI application» con un CancelledError, y el documento sigue en la cola. La cola trabaja durante todo este paso.
+#      Sin ese tope, uvicorn esperaba sin límite y el SIGKILL de los 100 s podía llegar antes del paso 2.
+#   2. Recién entonces corre _shutdown_drenar_colas: la cola sigue con lo que le queda hasta completar APAGADO_MAX_S desde el
+#      SIGTERM, y después se detiene: lo que seguía en espera responde impresora_no_responde (no se mandó) y una hoja en vuelo queda
+#      sin_respuesta. Antes esperaba 90 s contados desde aquí, y con el paso 1 encima el SIGKILL la cortaba a medias.
+# Por eso el plazo de drenar se cuenta desde el SIGTERM (que se anota al llegar) y no desde que empieza el paso 2.
+try:
+    APAGADO_MAX_S = float(os.environ.get("APAGADO_MAX_S", "95"))   # solo las pruebas lo cambian
+except ValueError:
+    APAGADO_MAX_S = 95.0
+DRENAR_SIN_SENAL_S = 90.0   # si no se supo cuándo llegó el SIGTERM (otro servidor, otra señal): como antes
+_apagado_desde: float | None = None
+
+
+def _anotar_sigterm() -> None:
+    """Anota cuándo llega el SIGTERM y se lo pasa a uvicorn tal cual (uvicorn pone su manejador antes de arrancar la app y lo saca al
+    terminar). Solo en el hilo principal, que es donde corre uvicorn."""
+    if threading.current_thread() is not threading.main_thread():
+        return
+    anterior = signal.getsignal(signal.SIGTERM)
+    if not callable(anterior):
+        return
+
+    def al_recibir(sig, frame):
+        global _apagado_desde
+        if _apagado_desde is None:
+            _apagado_desde = time.monotonic()
+        anterior(sig, frame)
+
+    signal.signal(signal.SIGTERM, al_recibir)
+
+
+@app.on_event("startup")
+async def _startup_anotar_sigterm() -> None:
+    _anotar_sigterm()
 
 
 @app.on_event("startup")
@@ -39,9 +85,13 @@ async def _startup_cleanup_ted_cache() -> None:
 
 @app.on_event("shutdown")
 async def _shutdown_drenar_colas() -> None:
-    """Al apagar (deploy, restart): uvicorn ya esperó las peticiones abiertas; aquí se espera lo que quedó en la cola de
-    /document de alguien que ya colgó, para no cortar un documento a medias."""
-    await _colas.drenar(DRENAR_MAX_S)
+    """Al apagar (deploy, restart), después de que uvicorn esperó o cortó las peticiones abiertas: la cola de /document sigue con lo
+    que tiene hasta completar APAGADO_MAX_S desde el SIGTERM, para no cortar un documento a medias, y después se detiene."""
+    if _apagado_desde is not None:
+        queda = APAGADO_MAX_S - (time.monotonic() - _apagado_desde)
+    else:
+        queda = DRENAR_SIN_SENAL_S
+    await _colas.drenar(max(0.0, queda))
 
 
 def auth(authorization: str | None = Header(default=None)) -> None:
@@ -241,8 +291,10 @@ async def print_document(printer_id: str, spec: DocumentSpec) -> dict:
     Baja un PDF desde la URL y lo imprime en la impresora IPP indicada (facturas, albaranes y hojas A4 en la Brother).
 
     1-dic-2026: pasa por la cola de la impresora (cola_ipp.py): un documento a la vez, en orden de llegada, sin rechazar por
-    ocupada, y aunque quien llamó cuelgue el documento sale completo. Éxito: 200 como antes, más espera_cola_s y reintentos.
-    Falla: 503 (nunca 502, que Cloudflare tapa) con detail {codigo, paginas_total, paginas_enviadas, pagina_fallida,
+    ocupada, y aunque quien llamó cuelgue el documento sale completo. Antes de cada hoja espera, sin mandar nada, mientras la
+    impresora imprime otra cosa o está detenida. Con espera_max_s, si la primera hoja no alcanza a salir en ese plazo, no se manda
+    nada (503 ocupada_agotada, resultado_desconocido false). Éxito: 200 como antes, más espera_cola_s, espera_impresora_s y
+    reintentos. Falla: 503 (nunca 502, que Cloudflare tapa) con detail {codigo, paginas_total, paginas_enviadas, pagina_fallida,
     resultado_desconocido, mensaje}. Con resultado_desconocido false se sabe que no salió nada del documento.
 
     El servicio nunca cachea el PDF: cada impresión baja el PDF de nuevo.
